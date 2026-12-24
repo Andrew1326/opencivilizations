@@ -1,997 +1,764 @@
 /**
- * MainMap Scene - Primary game scene for base building
+ * MainMap - the player's own base.
  *
- * Supports both online (server) and offline (localStorage) modes.
- * Server mode is primary; falls back to offline if unavailable.
+ * Shows the state held by the backend and turns taps into requests. It owns
+ * no game rules: what is allowed comes from the shared core.
  */
 
 import Phaser from 'phaser';
-import { GridSystem } from '../systems/GridSystem';
-import { Building, GhostBuilding } from '../entities/Building';
-import type { BuildingType, BuildingData, BaseLayout, Resources, MatchFoundMessage } from '@shared/types';
-import {
-  GRID_SIZE,
-  TILE_WIDTH,
-  TILE_HEIGHT,
-  TILE_WIDTH_HALF,
-  TILE_HEIGHT_HALF,
-  GRID_LINE_COLOR,
-  GRID_FILL_COLOR,
-  BUILDINGS,
-  BUILDING_COSTS,
-  STORAGE_KEY,
-} from '@shared/constants';
-import { networkService, ServerState } from '../../services/NetworkService';
-import { getBuildingCatalog, formatCost, getBuildingTexture } from '../ui/buildingCatalog';
-import { findSpacingConflict } from '@shared/placement';
-import { wallVariant, shouldMirrorWall, cellKey } from '../systems/wallTiling';
+import type { BuildingData, BuildingType, GameEvent, PlayerState, ResourceCost, ResourceNode } from '@shared/types';
+import { BUILDINGS, GRID_SIZE, NATIONS, TILE_HEIGHT_HALF, TILE_WIDTH_HALF } from '@shared/constants';
+import { buildBlocker, placementError } from '@shared/game/actions';
+import { defenseDamage, isComplete, producerCapacity, producerStored, totalWorkers } from '@shared/game/formulas';
+import { app } from '../../app';
+import { sounds } from '../../audio';
+import { CameraController } from '../camera';
+import { drawGridOverlay, drawTerrain, fieldBounds } from '../terrain';
+import { BuildingView, GhostBuilding, footprintCentre, retileWalls } from '../entities/Building';
+import { UnitSprite } from '../entities/UnitSprite';
+import { propKey } from '../assets';
+import { depthOf, footprintCorners, gridToWorld, worldToGrid } from '../iso';
+import { burst, floatText } from '../fx';
+import { cellKey } from '../systems/wallTiling';
 import { gridLineCells } from '../systems/gridLine';
 
-// Wall sprite texture. The two isometric orientations are this one well-lit
-// render, mirrored across X for the perpendicular (col) axis (see refreshWalls).
-const WALL_TEXTURE = 'building-wall';
-// Corner cells (neighbours on both axes) use a dedicated symmetric corner tower
-// instead of a straight segment (which would protrude past the turn).
-const WALL_CORNER_TEXTURE = 'building-wall-corner';
+type Mode =
+  | { kind: 'idle' }
+  | { kind: 'place'; type: BuildingType }
+  | { kind: 'move'; id: string; type: BuildingType };
+
+interface Villager {
+  sprite: UnitSprite;
+  row: number;
+  col: number;
+  toRow: number;
+  toCol: number;
+  wait: number;
+  siteId: string | null;
+}
+
+const RESOURCE_COLORS: Record<string, string> = { food: '#ff8f7a', gold: '#ffd866', oil: '#b9c6da' };
+const BUBBLE_SHOW_FRACTION = 0.08;
+const VILLAGER_SPEED = 1.5;
+const MAX_VILLAGERS = 8;
 
 export class MainMap extends Phaser.Scene {
-  private gridSystem!: GridSystem;
-  private gridGraphics!: Phaser.GameObjects.Graphics;
-  private buildings: Building[] = [];
-  private buildingMap: Map<string, Building> = new Map();
-  private ghostBuilding: GhostBuilding | null = null;
-  private selectedBuildingType: BuildingType | null = null;
-  private lastValidPosition: { row: number; col: number; valid: boolean } | null = null;
-  private demolishMode = false;
-
-  // Online/offline mode
-  private isOnline = false;
-  private resources: Resources = { food: 500, gold: 500, oil: 0 };
-
-  // UI elements (HTML-based)
-  private foodElement: HTMLElement | null = null;
-  private goldElement: HTMLElement | null = null;
-  private oilElement: HTMLElement | null = null;
-  private statusElement: HTMLElement | null = null;
+  private views = new Map<string, BuildingView>();
+  private nodeViews = new Map<string, Phaser.GameObjects.Container>();
+  private bubbles = new Map<string, Phaser.GameObjects.Container>();
+  private villagers: Villager[] = [];
+  private occupied = new Uint8Array(GRID_SIZE * GRID_SIZE);
+  private mode: Mode = { kind: 'idle' };
+  private ghost: GhostBuilding | null = null;
+  private ghostCell: { row: number; col: number } | null = null;
+  private ghostValid = false;
+  private selectedId: string | null = null;
+  private selection!: Phaser.GameObjects.Graphics;
+  private gridOverlay!: Phaser.GameObjects.Graphics;
+  private flag: Phaser.GameObjects.Image | null = null;
+  private controller!: CameraController;
+  private painting = false;
+  private paintLast: { row: number; col: number } | null = null;
+  private painted = new Set<string>();
+  private lastZoom = 0;
+  private keys!: Phaser.Types.Input.Keyboard.CursorKeys;
+  private bubbleClock = 0;
+  private asleep = false;
 
   constructor() {
     super({ key: 'MainMap' });
   }
 
-  /**
-   * Preload building sprite textures (only the types that have a render).
-   * Phaser waits for these before create(), so buildings can use them.
-   */
-  preload(): void {
-    const loaded = new Set<string>();
-    for (const type of Object.keys(BUILDINGS) as BuildingType[]) {
-      const texture = getBuildingTexture(type);
-      if (texture && !loaded.has(texture.key)) {
-        loaded.add(texture.key);
-        this.load.image(texture.key, texture.url);
-      }
+  create(): void {
+    drawTerrain(this);
+    this.gridOverlay = drawGridOverlay(this);
+    this.selection = this.add.graphics().setDepth(-800);
+
+    const bounds = fieldBounds();
+    this.controller = new CameraController(this, {
+      bounds: new Phaser.Geom.Rectangle(bounds.x - 200, bounds.y - 200, bounds.width + 400, bounds.height + 400),
+      canPan: (pointer) => !this.startsPaint(pointer) && !this.startsGhostDrag(pointer),
+      onTap: (pointer) => this.onTap(pointer),
+    });
+    this.cameras.main.setBackgroundColor(0x24462c);
+    this.focusOnBase(app.state);
+
+    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => this.onPointerMove(pointer));
+    this.input.on('pointerup', () => this.stopPaint());
+    this.input.on('pointerupoutside', () => this.stopPaint());
+    this.keys = this.input.keyboard!.createCursorKeys();
+    this.input.keyboard!.on('keydown-ESC', () => {
+      if (this.mode.kind !== 'idle') this.setMode({ kind: 'idle' });
+      else app.emit('select', null);
+    });
+
+    app.on('state', (state) => this.sync(state));
+    app.on('gameEvents', (events) => this.showEvents(events));
+    app.on('select', (id) => this.setSelected(id));
+    app.on('place', (type) => this.setMode(type ? { kind: 'place', type } : { kind: 'idle' }));
+    app.on('move', (id) => {
+      const building = id ? app.state.buildings.find((b) => b.id === id) : null;
+      this.setMode(building ? { kind: 'move', id: building.id, type: building.type } : { kind: 'idle' });
+    });
+    app.on('confirmPlace', () => this.confirmGhost());
+    app.on('focus', (id) => {
+      const view = this.views.get(id);
+      if (view) this.cameras.main.pan(view.x, view.y, 350, 'Sine.easeInOut');
+    });
+    app.on('battle', (data) => {
+      this.setMode({ kind: 'idle' });
+      app.emit('select', null);
+      this.asleep = true;
+      this.scene.sleep();
+      this.scene.run('Battle', data);
+    });
+    app.on('home', () => {
+      this.scene.stop('Battle');
+      this.scene.wake();
+      this.asleep = false;
+      this.sync(app.state);
+    });
+
+    this.sync(app.state);
+    this.game.events.emit('map-ready');
+  }
+
+  private focusOnBase(state: PlayerState): void {
+    const town = state.buildings.find((b) => b.type === 'townCenter');
+    const centre = town ? footprintCentre('townCenter', town.row, town.col) : gridToWorld(GRID_SIZE / 2, GRID_SIZE / 2);
+    const camera = this.cameras.main;
+    camera.setZoom(camera.width < 700 ? 0.8 : 1.05);
+    camera.centerOn(centre.x, centre.y);
+  }
+
+  // ------------------------------------------------------------
+  // State -> views
+  // ------------------------------------------------------------
+
+  private sync(state: PlayerState): void {
+    if (this.asleep) return;
+    const seen = new Set<string>();
+    for (const data of state.buildings) {
+      seen.add(data.id);
+      const view = this.views.get(data.id);
+      if (view) view.sync(data, state.age);
+      else this.views.set(data.id, new BuildingView(this, data, state.age));
+    }
+    for (const [id, view] of this.views) {
+      if (seen.has(id)) continue;
+      view.destroy();
+      this.views.delete(id);
+      this.bubbles.get(id)?.destroy();
+      this.bubbles.delete(id);
+      if (this.selectedId === id) app.emit('select', null);
     }
 
-    // Dedicated corner-tower sprite for wall corners (alongside wall.png).
-    const wallTex = getBuildingTexture('wall');
-    if (wallTex) {
-      this.load.image(WALL_CORNER_TEXTURE, wallTex.url.replace(/wall\.png$/, 'wall_corner.png'));
+    this.rebuildOccupancy(state);
+    retileWalls(this, state.buildings, state.age, this.views);
+    this.syncNodes(state.nodes);
+    this.syncFlag(state);
+    this.syncVillagers(state);
+    this.refreshBubbles();
+    this.drawSelection();
+    this.applyOverlayScale(true);
+    if (this.mode.kind !== 'idle') this.refreshGhost();
+  }
+
+  private rebuildOccupancy(state: PlayerState): void {
+    this.occupied.fill(0);
+    for (const b of state.buildings) {
+      const def = BUILDINGS[b.type];
+      for (let r = b.row; r < b.row + def.height; r++) {
+        for (let c = b.col; c < b.col + def.width; c++) this.occupied[r * GRID_SIZE + c] = 1;
+      }
     }
   }
 
-  /**
-   * Re-evaluate every wall's orientation from its neighbours so a run of walls
-   * forms one continuous fence. Call after any building is added or removed.
-   */
-  private refreshWalls(): void {
-    const wallCells = new Set<string>();
-    for (const b of this.buildings) {
-      if (b.buildingType === 'wall') wallCells.add(cellKey(b.gridRow, b.gridCol));
-    }
+  private isFree(row: number, col: number): boolean {
+    const r = Math.floor(row);
+    const c = Math.floor(col);
+    if (r < 0 || c < 0 || r >= GRID_SIZE || c >= GRID_SIZE) return false;
+    return this.occupied[r * GRID_SIZE + c] === 0;
+  }
 
-    for (const b of this.buildings) {
-      if (b.buildingType !== 'wall') continue;
-      const variant = wallVariant(wallCells, b.gridRow, b.gridCol);
-      if (variant === 'corner') {
-        // Corner cell: use the symmetric corner tower (never mirrored).
-        b.setSpriteTexture(WALL_CORNER_TEXTURE, false);
+  private syncNodes(nodes: ResourceNode[]): void {
+    const seen = new Set<string>();
+    for (const node of nodes) {
+      seen.add(node.id);
+      if (this.nodeViews.has(node.id)) continue;
+      const at = gridToWorld(node.row + 0.5, node.col + 0.5);
+      const container = this.add.container(at.x, at.y).setDepth(depthOf(node.row + 0.5, node.col + 0.5));
+      const key = propKey(node.type === 'berry' ? 'berryBush' : 'goldOre');
+      if (this.textures.exists(key)) {
+        const image = this.add.image(0, 0, key).setOrigin(0.5, 0.82);
+        image.setScale(58 / image.width);
+        container.add(image);
       } else {
-        // Mirror the single well-lit wall art for the col axis; row axis /
-        // isolated use it unflipped.
-        b.setSpriteTexture(WALL_TEXTURE, shouldMirrorWall(variant));
+        const g = this.add.graphics();
+        g.fillStyle(node.type === 'berry' ? 0xc0392b : 0xf1c40f, 1);
+        g.fillCircle(0, -8, 11);
+        g.lineStyle(2, 0x10151c, 1);
+        g.strokeCircle(0, -8, 11);
+        container.add(g);
       }
+      const hint = this.add.image(0, -44, node.type === 'berry' ? 'icon-food' : 'icon-gold').setScale(0.2);
+      container.add(hint);
+      this.tweens.add({ targets: hint, y: -50, duration: 800, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+      container.setScale(0.2);
+      this.tweens.add({ targets: container, scale: 1, duration: 260, ease: 'Back.easeOut' });
+      this.nodeViews.set(node.id, container);
+    }
+    for (const [id, view] of this.nodeViews) {
+      if (seen.has(id)) continue;
+      view.destroy();
+      this.nodeViews.delete(id);
     }
   }
 
-  async create(): Promise<void> {
-    // Calculate grid dimensions for camera setup
-    const gridPixelWidth = GRID_SIZE * TILE_WIDTH;
-    const gridPixelHeight = GRID_SIZE * TILE_HEIGHT;
-
-    // Calculate zoom to fit entire grid in view with padding
-    const paddingFactor = 0.85; // 85% of viewport used for grid
-    const zoomX = (this.cameras.main.width * paddingFactor) / gridPixelWidth;
-    const zoomY = (this.cameras.main.height * paddingFactor) / gridPixelHeight;
-    const zoom = Math.min(zoomX, zoomY);
-
-    // Set camera zoom
-    this.cameras.main.setZoom(zoom);
-
-    // Grid origin at a fixed world position - top point of the isometric grid
-    // The grid extends down and to both sides from this point
-    const originX = gridPixelWidth / 2;
-    const originY = 50; // Small top padding
-
-    // Initialize grid system
-    this.gridSystem = new GridSystem(originX, originY);
-
-    // Draw the grid
-    this.drawGrid();
-
-    // Center the camera on the grid center
-    // Grid center in world coords is at (originX, originY + gridPixelHeight/2)
-    const gridCenterX = originX;
-    const gridCenterY = originY + gridPixelHeight / 2;
-    this.cameras.main.centerOn(gridCenterX, gridCenterY);
-
-    // Setup input handlers
-    this.setupInput();
-
-    // Setup UI button handlers
-    this.setupUIButtons();
-
-    // Create UI text displays
-    this.createUIOverlay();
-
-    // Attempt to connect to server
-    this.updateStatus('Connecting to server...');
-    const connected = await networkService.connect();
-
-    if (connected) {
-      this.isOnline = true;
-      this.updateStatus('Online - Connected to server');
-      this.setupServerSync();
-    } else {
-      this.isOnline = false;
-      this.updateStatus('Offline - Using local storage');
-      this.loadLayout();
-    }
-  }
-
-  /**
-   * Draw the isometric grid
-   */
-  private drawGrid(): void {
-    this.gridGraphics = this.add.graphics();
-
-    // Draw filled grid background
-    // Tiles are drawn centered between grid lines (at row+0.5, col+0.5)
-    this.gridGraphics.fillStyle(GRID_FILL_COLOR, 0.3);
-
-    for (let row = 0; row < GRID_SIZE; row++) {
-      for (let col = 0; col < GRID_SIZE; col++) {
-        // Center tile between grid intersections
-        const pos = this.gridSystem.gridToScreen(row + 0.5, col + 0.5);
-        this.drawTile(pos.x, pos.y, GRID_FILL_COLOR, 0.3);
-      }
-    }
-
-    // Draw grid lines (pass through grid intersections 0 to GRID_SIZE)
-    this.gridGraphics.lineStyle(1, GRID_LINE_COLOR, 0.5);
-
-    for (let row = 0; row <= GRID_SIZE; row++) {
-      const start = this.gridSystem.gridToScreen(row, 0);
-      const end = this.gridSystem.gridToScreen(row, GRID_SIZE);
-      this.gridGraphics.lineBetween(start.x, start.y, end.x, end.y);
-    }
-
-    for (let col = 0; col <= GRID_SIZE; col++) {
-      const start = this.gridSystem.gridToScreen(0, col);
-      const end = this.gridSystem.gridToScreen(GRID_SIZE, col);
-      this.gridGraphics.lineBetween(start.x, start.y, end.x, end.y);
-    }
-  }
-
-  /**
-   * Draw a single isometric tile
-   */
-  private drawTile(x: number, y: number, color: number, alpha: number): void {
-    this.gridGraphics.fillStyle(color, alpha);
-    this.gridGraphics.beginPath();
-    this.gridGraphics.moveTo(x, y - TILE_HEIGHT_HALF);
-    this.gridGraphics.lineTo(x + TILE_WIDTH_HALF, y);
-    this.gridGraphics.lineTo(x, y + TILE_HEIGHT_HALF);
-    this.gridGraphics.lineTo(x - TILE_WIDTH_HALF, y);
-    this.gridGraphics.closePath();
-    this.gridGraphics.fillPath();
-  }
-
-  /**
-   * Setup mouse/touch input handlers
-   */
-  private setupInput(): void {
-    // Track dragging state for camera pan
-    let isDragging = false;
-    let dragStartX = 0;
-    let dragStartY = 0;
-    let cameraStartX = 0;
-    let cameraStartY = 0;
-
-    // Drag-to-paint walls: hold and drag to lay a continuous run.
-    let isPaintingWalls = false;
-    let lastPaintedCell: { row: number; col: number } | null = null;
-    const paintedCells = new Set<string>();
-
-    const isPaintable = (type: BuildingType | null): boolean =>
-      !!type && !!BUILDINGS[type].allowAdjacent;
-
-    // Place one wall cell during a paint stroke, de-duping within the stroke.
-    const paintCell = (row: number, col: number): void => {
-      const type = this.selectedBuildingType;
-      if (!type) return;
-      const key = cellKey(row, col);
-      if (paintedCells.has(key)) return;
-      const def = BUILDINGS[type];
-      if (!this.gridSystem.canPlace(row, col, def.width, def.height)) return;
-      if (this.hasSpacingConflict(type, row, col)) return;
-      paintedCells.add(key);
-      this.placeBuilding(type, row, col);
-    };
-
-    const stopPainting = (): void => {
-      isPaintingWalls = false;
-      lastPaintedCell = null;
-      paintedCells.clear();
-    };
-
-    // Pointer move - update ghost building position and handle drag
-    this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
-      // Handle camera dragging
-      if (isDragging && pointer.isDown) {
-        const dx = pointer.x - dragStartX;
-        const dy = pointer.y - dragStartY;
-        this.cameras.main.scrollX = cameraStartX - dx / this.cameras.main.zoom;
-        this.cameras.main.scrollY = cameraStartY - dy / this.cameras.main.zoom;
-        return;
-      }
-
-      if (!this.selectedBuildingType || !this.ghostBuilding) return;
-
-      // Convert screen coordinates to world coordinates (accounting for camera)
-      const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
-      const gridPos = this.gridSystem.screenToGrid(worldPoint.x, worldPoint.y);
-      const def = BUILDINGS[this.selectedBuildingType];
-
-      // Check if placement is valid (in bounds, unoccupied, and respects spacing)
-      const isValid =
-        this.gridSystem.canPlace(gridPos.row, gridPos.col, def.width, def.height) &&
-        !this.hasSpacingConflict(this.selectedBuildingType, gridPos.row, gridPos.col);
-
-      // Get screen position for the building center (centered over the footprint)
-      const centerRow = gridPos.row + def.height / 2;
-      const centerCol = gridPos.col + def.width / 2;
-      const screenPos = this.gridSystem.gridToScreen(centerRow, centerCol);
-
-      // Update ghost building
-      this.ghostBuilding.update(screenPos.x, screenPos.y, isValid);
-      this.lastValidPosition = { row: gridPos.row, col: gridPos.col, valid: isValid };
-
-      // Drag-to-paint walls: place every cell crossed since the last sample
-      // (interpolated so a fast drag leaves no gaps).
-      if (isPaintingWalls && pointer.isDown) {
-        const from = lastPaintedCell ?? gridPos;
-        for (const cell of gridLineCells(from.row, from.col, gridPos.row, gridPos.col)) {
-          paintCell(cell.row, cell.col);
-        }
-        lastPaintedCell = { row: gridPos.row, col: gridPos.col };
-      }
-    });
-
-    // Pointer down - start drag or place building
-    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      // Demolish mode: left-click a building to remove it
-      if (this.demolishMode) {
-        if (pointer.leftButtonDown()) {
-          this.handleDemolishClick(pointer);
-        }
-        return;
-      }
-
-      // If no building selected, start camera drag
-      if (!this.selectedBuildingType) {
-        isDragging = true;
-        dragStartX = pointer.x;
-        dragStartY = pointer.y;
-        cameraStartX = this.cameras.main.scrollX;
-        cameraStartY = this.cameras.main.scrollY;
-        return;
-      }
-
-      // Place building if valid position
-      if (!this.lastValidPosition || !this.lastValidPosition.valid) return;
-
-      const { row, col } = this.lastValidPosition;
-      this.placeBuilding(this.selectedBuildingType, row, col);
-
-      // Walls: begin a drag-paint stroke so dragging lays a continuous run.
-      if (pointer.leftButtonDown() && isPaintable(this.selectedBuildingType)) {
-        isPaintingWalls = true;
-        paintedCells.clear();
-        paintedCells.add(cellKey(row, col));
-        lastPaintedCell = { row, col };
-      }
-    });
-
-    // Pointer up - stop dragging / painting
-    this.input.on('pointerup', () => {
-      isDragging = false;
-      stopPainting();
-    });
-    this.input.on('pointerupoutside', () => {
-      isDragging = false;
-      stopPainting();
-    });
-
-    // Mouse wheel - zoom in/out (Google Maps style: zoom toward cursor)
-    this.input.on('wheel', (pointer: Phaser.Input.Pointer, _gameObjects: Phaser.GameObjects.GameObject[], _deltaX: number, deltaY: number) => {
-      const camera = this.cameras.main;
-      const oldZoom = camera.zoom;
-
-      // Calculate world point under cursor manually (more reliable than getWorldPoint)
-      const worldX = camera.scrollX + (pointer.x - camera.width / 2) / oldZoom;
-      const worldY = camera.scrollY + (pointer.y - camera.height / 2) / oldZoom;
-
-      // Calculate new zoom level
-      const zoomChange = deltaY > 0 ? -0.1 : 0.1;
-      const newZoom = Phaser.Math.Clamp(oldZoom + zoomChange, 0.2, 2);
-
-      // Calculate new scroll so the world point stays under cursor
-      // Formula: worldX = scrollX + (pointerX - width/2) / zoom
-      // Solving for scrollX: scrollX = worldX - (pointerX - width/2) / zoom
-      const newScrollX = worldX - (pointer.x - camera.width / 2) / newZoom;
-      const newScrollY = worldY - (pointer.y - camera.height / 2) / newZoom;
-
-      // Apply new scroll and zoom
-      camera.setScroll(newScrollX, newScrollY);
-      camera.setZoom(newZoom);
-    });
-
-    // Keyboard zoom - Ctrl + / Ctrl -
-    // Escape - cancel building placement
-    this.input.keyboard?.on('keydown', (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        this.closeBuildingMenu();
-        this.cancelBuildingPlacement();
-      } else if (event.ctrlKey || event.metaKey) {
-        if (event.key === '=' || event.key === '+') {
-          event.preventDefault();
-          const newZoom = Phaser.Math.Clamp(this.cameras.main.zoom + 0.1, 0.2, 2);
-          this.cameras.main.setZoom(newZoom);
-        } else if (event.key === '-') {
-          event.preventDefault();
-          const newZoom = Phaser.Math.Clamp(this.cameras.main.zoom - 0.1, 0.2, 2);
-          this.cameras.main.setZoom(newZoom);
-        }
-      }
-    });
-
-    // Right-click - cancel building placement or exit demolish mode
-    this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
-      if (pointer.rightButtonDown() && (this.selectedBuildingType || this.demolishMode)) {
-        this.cancelBuildingPlacement();
-      }
-    });
-  }
-
-  /**
-   * Cancel building placement mode (also exits demolish mode)
-   */
-  private cancelBuildingPlacement(): void {
-    this.selectedBuildingType = null;
-    this.lastValidPosition = null;
-    this.demolishMode = false;
-
-    if (this.ghostBuilding) {
-      this.ghostBuilding.hide();
-    }
-
-    // Remove selected state from building cards
-    document.querySelectorAll('.building-card').forEach((card) => {
-      card.classList.remove('selected');
-    });
-    document.getElementById('demolish-btn')?.classList.remove('active');
-  }
-
-  /**
-   * Setup UI button handlers
-   */
-  private setupUIButtons(): void {
-    // Build the catalog menu once, then wire the "Add Building" button to open it
-    this.populateBuildingMenu();
-
-    document.getElementById('add-building-btn')?.addEventListener('click', () => {
-      this.openBuildingMenu();
-    });
-    document.getElementById('building-menu-close')?.addEventListener('click', () => {
-      this.closeBuildingMenu();
-    });
-    document.getElementById('building-menu-backdrop')?.addEventListener('click', () => {
-      this.closeBuildingMenu();
-    });
-
-    // Demolish button - toggles demolish mode
-    const demolishBtn = document.getElementById('demolish-btn');
-    if (demolishBtn) {
-      demolishBtn.addEventListener('click', () => {
-        this.toggleDemolishMode();
-      });
-    }
-
-    // Attack button
-    const attackBtn = document.getElementById('attack-btn');
-    if (attackBtn) {
-      attackBtn.addEventListener('click', () => {
-        this.findMatch();
-      });
-    }
-  }
-
-  /**
-   * Build the building catalog menu from shared constants.
-   * Cards are grouped by age and show an image (or color swatch) and price.
-   */
-  private populateBuildingMenu(): void {
-    const grid = document.getElementById('building-menu-grid');
-    if (!grid) return;
-
-    grid.innerHTML = '';
-    let currentAge: string | null = null;
-
-    for (const entry of getBuildingCatalog()) {
-      // Age section header
-      if (entry.age !== currentAge) {
-        currentAge = entry.age;
-        const header = document.createElement('div');
-        header.className = 'age-header';
-        header.textContent = entry.ageName;
-        grid.appendChild(header);
-      }
-
-      const card = document.createElement('div');
-      card.className = 'building-card';
-      card.dataset.building = entry.type;
-
-      // Show the rendered sprite if one exists, otherwise a color swatch
-      if (entry.imageUrl) {
-        const img = document.createElement('img');
-        img.className = 'thumb';
-        img.alt = entry.name;
-        img.src = entry.imageUrl;
-        img.onerror = () => {
-          const swatch = document.createElement('div');
-          swatch.className = 'swatch';
-          swatch.style.background = entry.color;
-          img.replaceWith(swatch);
-        };
-        card.appendChild(img);
-      } else {
-        const swatch = document.createElement('div');
-        swatch.className = 'swatch';
-        swatch.style.background = entry.color;
-        card.appendChild(swatch);
-      }
-
-      const name = document.createElement('div');
-      name.className = 'b-name';
-      name.textContent = entry.name;
-      card.appendChild(name);
-
-      const size = document.createElement('div');
-      size.className = 'b-size';
-      size.textContent = `${entry.width}×${entry.height}`;
-      card.appendChild(size);
-
-      const cost = document.createElement('div');
-      cost.className = 'b-cost';
-      cost.textContent = formatCost(entry.cost);
-      card.appendChild(cost);
-
-      card.addEventListener('click', () => {
-        document.querySelectorAll('.building-card').forEach((c) => c.classList.remove('selected'));
-        card.classList.add('selected');
-        this.selectBuildingType(entry.type);
-        this.closeBuildingMenu();
-        this.updateStatus(`${entry.name} selected - click the grid to place (Esc to cancel)`);
-      });
-
-      grid.appendChild(card);
-    }
-  }
-
-  /**
-   * Open the building catalog menu (marks unaffordable buildings)
-   */
-  private openBuildingMenu(): void {
-    // Reflect affordability against current resources
-    document.querySelectorAll<HTMLElement>('.building-card').forEach((card) => {
-      const type = card.dataset.building as BuildingType | undefined;
-      if (!type) return;
-      const cost = BUILDING_COSTS[type] ?? {};
-      const affordable =
-        this.resources.food >= (cost.food ?? 0) &&
-        this.resources.gold >= (cost.gold ?? 0) &&
-        this.resources.oil >= (cost.oil ?? 0);
-      card.classList.toggle('unaffordable', !affordable);
-    });
-
-    document.getElementById('building-menu')?.classList.remove('hidden');
-  }
-
-  /**
-   * Close the building catalog menu
-   */
-  private closeBuildingMenu(): void {
-    document.getElementById('building-menu')?.classList.add('hidden');
-  }
-
-  /**
-   * Toggle demolish mode on/off
-   */
-  private toggleDemolishMode(): void {
-    if (this.demolishMode) {
-      this.cancelBuildingPlacement();
-      this.updateStatus('Demolish mode off');
+  /** The nation's banner flies in front of the Town Center. */
+  private syncFlag(state: PlayerState): void {
+    const town = state.buildings.find((b) => b.type === 'townCenter');
+    const key = propKey('flag');
+    if (!town || !state.nation || !this.textures.exists(key)) {
+      this.flag?.setVisible(false);
       return;
     }
-
-    // Entering demolish mode: cancel any active placement first
-    this.selectedBuildingType = null;
-    this.lastValidPosition = null;
-    this.ghostBuilding?.hide();
-    this.closeBuildingMenu();
-    document.querySelectorAll('.building-card').forEach((card) => card.classList.remove('selected'));
-
-    this.demolishMode = true;
-    document.getElementById('demolish-btn')?.classList.add('active');
-    this.updateStatus('Demolish mode - click a building to remove it');
-  }
-
-  /**
-   * Select a building type for placement
-   */
-  private selectBuildingType(type: BuildingType): void {
-    // Selecting a building to place exits demolish mode
-    this.demolishMode = false;
-    document.getElementById('demolish-btn')?.classList.remove('active');
-
-    this.selectedBuildingType = type;
-
-    // Remove existing ghost
-    if (this.ghostBuilding) {
-      this.ghostBuilding.destroy();
+    if (!this.flag) {
+      this.flag = this.add.image(0, 0, key).setOrigin(0.3, 0.95);
+      this.flag.setScale(46 / this.flag.width);
     }
-
-    // Create new ghost building
-    this.ghostBuilding = new GhostBuilding(this, type);
+    const def = BUILDINGS.townCenter;
+    const row = town.row + def.height + 0.35;
+    const col = town.col + def.width - 0.4;
+    const at = gridToWorld(row, col);
+    this.flag.setPosition(at.x, at.y).setVisible(true).setDepth(depthOf(row, col));
+    this.flag.setTint(Phaser.Display.Color.HexStringToColor(NATIONS[state.nation].colorPalette.primary).color);
   }
 
-  /**
-   * Create UI overlay for resources and status
-   */
-  private createUIOverlay(): void {
-    // Get HTML elements for resource display
-    this.foodElement = document.getElementById('food-value');
-    this.goldElement = document.getElementById('gold-value');
-    this.oilElement = document.getElementById('oil-value');
-    this.statusElement = document.getElementById('status-display');
+  // ------------------------------------------------------------
+  // Collect bubbles
+  // ------------------------------------------------------------
 
-    this.updateResourceDisplay();
-  }
-
-  /**
-   * Update the resource display
-   */
-  private updateResourceDisplay(): void {
-    if (this.foodElement) this.foodElement.textContent = String(this.resources.food);
-    if (this.goldElement) this.goldElement.textContent = String(this.resources.gold);
-    if (this.oilElement) this.oilElement.textContent = String(this.resources.oil);
-  }
-
-  /**
-   * Update the status display
-   */
-  private updateStatus(message: string): void {
-    if (this.statusElement) {
-      this.statusElement.textContent = message;
+  private refreshBubbles(): void {
+    const state = app.state;
+    const now = app.now();
+    for (const b of state.buildings) {
+      const def = BUILDINGS[b.type];
+      if (!def.produces) continue;
+      const view = this.views.get(b.id);
+      if (!view) continue;
+      const capacity = producerCapacity(b);
+      const stored = isComplete(b) ? producerStored(state, b, now) : 0;
+      const show = stored >= 1 && stored >= capacity * BUBBLE_SHOW_FRACTION;
+      let bubble = this.bubbles.get(b.id);
+      if (!show) {
+        bubble?.setVisible(false);
+        continue;
+      }
+      if (!bubble) {
+        bubble = this.makeBubble(def.produces);
+        this.bubbles.set(b.id, bubble);
+      }
+      bubble.setVisible(true);
+      bubble.setPosition(view.x, view.y - view.topOffset - 14);
+      bubble.setDepth(view.depth + 600);
+      bubble.setData('full', stored >= capacity);
     }
-    console.log(`[Status] ${message}`);
   }
 
-  /**
-   * Setup server state synchronization
-   */
-  private setupServerSync(): void {
-    // Handle state changes from server
-    networkService.onState((state: ServerState) => {
-      this.handleServerState(state);
-    });
-
-    // Handle errors from server
-    networkService.onServerError((error) => {
-      this.updateStatus(`Error: ${error.message}`);
-    });
-
-    // Handle building placed confirmation
-    networkService.onBuilding((building: BuildingData) => {
-      // Building will be added through state sync
-      console.log('Building placed confirmed:', building.id);
-    });
-
-    // Handle matchmaking responses
-    networkService.onMatchFound((attackerId: string, opponent: MatchFoundMessage['opponent']) => {
-      this.handleMatchFound(attackerId, opponent);
-    });
-
-    networkService.onNoMatch((reason: string) => {
-      this.updateStatus(`No match found: ${reason}`);
-    });
+  private makeBubble(resource: string): Phaser.GameObjects.Container {
+    const back = this.add.graphics();
+    back.fillStyle(0xfdf6e3, 1);
+    back.lineStyle(2.5, 0x1b2430, 1);
+    back.fillCircle(0, 0, 17);
+    back.strokeCircle(0, 0, 17);
+    back.fillTriangle(-6, 14, 6, 14, 0, 24);
+    back.lineBetween(-6, 15, 0, 24);
+    back.lineBetween(6, 15, 0, 24);
+    const image = this.add.image(0, 0, `icon-${resource}`).setScale(0.27);
+    return this.add.container(0, 0, [back, image]);
   }
 
-  /**
-   * Handle server state update
-   */
-  private handleServerState(state: ServerState): void {
-    // Update resources
-    this.resources = state.resources;
-    this.updateResourceDisplay();
+  // ------------------------------------------------------------
+  // Villagers (decoration: workers walk around and gather at building sites)
+  // ------------------------------------------------------------
 
-    // Sync buildings
-    this.syncBuildings(state.buildings);
-  }
+  private syncVillagers(state: PlayerState): void {
+    const wanted = Math.min(MAX_VILLAGERS, totalWorkers(state));
+    const town = state.buildings.find((b) => b.type === 'townCenter');
+    while (this.villagers.length < wanted) {
+      const row = (town?.row ?? 18) + 3.5 + Math.random() * 2;
+      const col = (town?.col ?? 18) + Math.random() * 4;
+      this.villagers.push({
+        sprite: new UnitSprite(this, 'villager', row, col),
+        row, col, toRow: row, toCol: col, wait: Math.random() * 2, siteId: null,
+      });
+    }
+    while (this.villagers.length > wanted) this.villagers.pop()?.sprite.destroy();
 
-  /**
-   * Sync buildings with server state
-   */
-  private syncBuildings(serverBuildings: Map<string, BuildingData>): void {
-    // Track which buildings we've seen from server
-    const serverIds = new Set<string>();
-
-    // Add or update buildings from server
-    serverBuildings.forEach((data, id) => {
-      serverIds.add(id);
-
-      if (!this.buildingMap.has(id)) {
-        // New building from server
-        this.addBuildingFromData(data);
+    // Send one villager to each active building site.
+    const sites = state.buildings.filter((b) => b.constructionEndsAt || b.upgradeEndsAt);
+    const siteIds = new Set(sites.map((b) => b.id));
+    for (const villager of this.villagers) {
+      if (villager.siteId && !siteIds.has(villager.siteId)) {
+        villager.siteId = null;
+        villager.wait = 0.3;
       }
-    });
-
-    // Remove buildings that no longer exist on server
-    this.buildingMap.forEach((_, id) => {
-      if (!serverIds.has(id)) {
-        this.removeBuildingById(id);
-      }
-    });
-
-    this.refreshWalls();
+    }
+    for (const site of sites) {
+      if (this.villagers.some((v) => v.siteId === site.id)) continue;
+      const free = this.villagers.find((v) => !v.siteId);
+      if (!free) break;
+      const def = BUILDINGS[site.type];
+      free.siteId = site.id;
+      free.toRow = site.row + def.height + 0.3;
+      free.toCol = site.col + def.width * (0.25 + Math.random() * 0.5);
+      free.wait = 0;
+    }
   }
 
-  /**
-   * Add a building from server data
-   */
-  private addBuildingFromData(data: BuildingData): void {
+  private pathClear(fromRow: number, fromCol: number, toRow: number, toCol: number): boolean {
+    const distance = Math.hypot(toRow - fromRow, toCol - fromCol);
+    const steps = Math.ceil(distance / 0.4);
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      if (!this.isFree(fromRow + (toRow - fromRow) * t, fromCol + (toCol - fromCol) * t)) return false;
+    }
+    return true;
+  }
+
+  private updateVillagers(dt: number): void {
+    for (const v of this.villagers) {
+      const dRow = v.toRow - v.row;
+      const dCol = v.toCol - v.col;
+      const distance = Math.hypot(dRow, dCol);
+      if (distance > 0.05) {
+        const stepSize = Math.min(distance, VILLAGER_SPEED * dt);
+        v.row += (dRow / distance) * stepSize;
+        v.col += (dCol / distance) * stepSize;
+        v.sprite.setGrid(v.row, v.col);
+        v.sprite.setMotion('move', dRow, dCol);
+        continue;
+      }
+      if (v.siteId) {
+        // Face the site and look busy.
+        v.sprite.setMotion('idle', -1, 0);
+        v.sprite.y = gridToWorld(v.row, v.col).y - Math.abs(Math.sin(this.time.now / 140)) * 3;
+        continue;
+      }
+      v.sprite.setMotion('idle', 0, 0);
+      v.wait -= dt;
+      if (v.wait > 0) continue;
+      v.wait = 1 + Math.random() * 4;
+      const stuck = !this.isFree(v.row, v.col);
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const row = Phaser.Math.Clamp(v.row + (Math.random() - 0.5) * 9, 1, GRID_SIZE - 1);
+        const col = Phaser.Math.Clamp(v.col + (Math.random() - 0.5) * 9, 1, GRID_SIZE - 1);
+        if (!this.isFree(row, col)) continue;
+        if (!stuck && !this.pathClear(v.row, v.col, row, col)) continue;
+        v.toRow = row;
+        v.toCol = col;
+        break;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------
+  // Selection
+  // ------------------------------------------------------------
+
+  private setSelected(id: string | null): void {
+    if (this.selectedId && this.selectedId !== id) this.views.get(this.selectedId)?.setHighlighted(false);
+    this.selectedId = id && this.views.has(id) ? id : null;
+    if (this.selectedId) this.views.get(this.selectedId)?.setHighlighted(true);
+    this.drawSelection();
+    this.revealSelected();
+  }
+
+  /** On narrow screens the panel covers the lower half; slide the building above it. */
+  private revealSelected(): void {
+    const view = this.selectedId ? this.views.get(this.selectedId) : undefined;
+    const camera = this.cameras.main;
+    if (!view || camera.width > 720) return;
+    const screenY = (view.y - camera.worldView.y) * camera.zoom;
+    const screenX = (view.x - camera.worldView.x) * camera.zoom;
+    const limit = camera.height * 0.42;
+    if (screenY < limit && screenY > 120 && screenX > 40 && screenX < camera.width - 40) return;
+    camera.pan(view.x, view.y + (camera.height * 0.2) / camera.zoom, 260, 'Sine.easeInOut');
+  }
+
+  private drawSelection(): void {
+    this.selection.clear();
+    const data = this.selectedId ? app.state.buildings.find((b) => b.id === this.selectedId) : null;
+    if (!data) return;
     const def = BUILDINGS[data.type];
+    const corners = footprintCorners(data.row, data.col, def.height, def.width);
+    this.selection.fillStyle(0xfff2b0, 0.35);
+    this.selection.lineStyle(2.5, 0xffe27a, 1);
+    this.selection.beginPath();
+    this.selection.moveTo(corners[0].x, corners[0].y);
+    for (let i = 1; i < 4; i++) this.selection.lineTo(corners[i].x, corners[i].y);
+    this.selection.closePath();
+    this.selection.fillPath();
+    this.selection.strokePath();
 
-    // Mark grid as occupied
-    this.gridSystem.occupy(data.row, data.col, def.width, def.height);
-
-    // Calculate screen position (centered over the footprint)
-    const centerRow = data.row + def.height / 2;
-    const centerCol = data.col + def.width / 2;
-    const screenPos = this.gridSystem.gridToScreen(centerRow, centerCol);
-
-    // Create building
-    const building = new Building(
-      this,
-      data.type,
-      data.row,
-      data.col,
-      screenPos.x,
-      screenPos.y,
-      data.id,
-      data.level
-    );
-
-    building.setDepth(data.row + data.col);
-    this.buildings.push(building);
-    this.buildingMap.set(data.id, building);
-  }
-
-  /**
-   * Remove a building by ID
-   */
-  private removeBuildingById(id: string): void {
-    const building = this.buildingMap.get(id);
-    if (building) {
-      const def = BUILDINGS[building.buildingType];
-      this.gridSystem.vacate(building.gridRow, building.gridCol, def.width, def.height);
-      building.destroy();
-      this.buildingMap.delete(id);
-      this.buildings = this.buildings.filter((b) => b.buildingId !== id);
+    if (def.defense && defenseDamage(data.type, data.level) > 0) {
+      const centre = footprintCentre(data.type, data.row, data.col);
+      const radius = def.defense.range * TILE_WIDTH_HALF * Math.SQRT2;
+      this.selection.lineStyle(2, 0xff7a6b, 0.8);
+      this.selection.fillStyle(0xff7a6b, 0.08);
+      this.selection.fillEllipse(centre.x, centre.y, radius * 2, radius);
+      this.selection.strokeEllipse(centre.x, centre.y, radius * 2, radius);
     }
   }
 
-  /**
-   * Handle a click while in demolish mode - remove the building under the cursor
-   */
-  private handleDemolishClick(pointer: Phaser.Input.Pointer): void {
-    const worldPoint = this.cameras.main.getWorldPoint(pointer.x, pointer.y);
+  // ------------------------------------------------------------
+  // Placing and moving
+  // ------------------------------------------------------------
 
-    const building = this.findBuildingAt(worldPoint.x, worldPoint.y);
-    if (!building) {
-      this.updateStatus('No building there - click a building to demolish');
+  private setMode(mode: Mode): void {
+    if (this.mode.kind === 'move') this.views.get(this.mode.id)?.setAlpha(1);
+    this.ghost?.destroy();
+    this.ghost = null;
+    this.ghostCell = null;
+    this.stopPaint();
+    this.mode = mode;
+    this.gridOverlay.setVisible(mode.kind !== 'idle');
+
+    if (mode.kind === 'idle') {
+      app.emit('placing', null);
+      return;
+    }
+    app.emit('select', null);
+    this.ghost = new GhostBuilding(this, mode.type, app.state.age);
+    if (mode.kind === 'move') {
+      const data = app.state.buildings.find((b) => b.id === mode.id);
+      this.views.get(mode.id)?.setAlpha(0.35);
+      if (data) this.ghostCell = { row: data.row, col: data.col };
+    } else {
+      this.ghostCell = this.findOpenCellNearView(mode.type);
+    }
+    this.refreshGhost();
+  }
+
+  /** Top-left cell of a footprint centred on a world point, kept on the map. */
+  private cellFor(type: BuildingType, worldX: number, worldY: number): { row: number; col: number } {
+    const def = BUILDINGS[type];
+    const grid = worldToGrid(worldX, worldY);
+    return {
+      row: Phaser.Math.Clamp(Math.round(grid.row - def.height / 2), 0, GRID_SIZE - def.height),
+      col: Phaser.Math.Clamp(Math.round(grid.col - def.width / 2), 0, GRID_SIZE - def.width),
+    };
+  }
+
+  /** A valid spot close to the middle of the screen to start the ghost on. */
+  private findOpenCellNearView(type: BuildingType): { row: number; col: number } {
+    const camera = this.cameras.main;
+    const start = this.cellFor(type, camera.midPoint.x, camera.midPoint.y);
+    for (let radius = 0; radius < 14; radius++) {
+      for (let dRow = -radius; dRow <= radius; dRow++) {
+        for (let dCol = -radius; dCol <= radius; dCol++) {
+          if (Math.max(Math.abs(dRow), Math.abs(dCol)) !== radius) continue;
+          const row = start.row + dRow;
+          const col = start.col + dCol;
+          if (placementError(app.state, type, row, col) === null) return { row, col };
+        }
+      }
+    }
+    return start;
+  }
+
+  private refreshGhost(): void {
+    if (!this.ghost || !this.ghostCell || this.mode.kind === 'idle') return;
+    const { row, col } = this.ghostCell;
+    const state = app.state;
+    this.ghostValid = this.mode.kind === 'move'
+      ? placementError(state, this.mode.type, row, col, this.mode.id) === null
+      : placementError(state, this.mode.type, row, col) === null && buildBlocker(state, this.mode.type) === null;
+    this.ghost.showAt(row, col, this.ghostValid);
+    app.emit('placing', { type: this.mode.type, moving: this.mode.kind === 'move', valid: this.ghostValid });
+  }
+
+  private pointerInGhost(pointer: Phaser.Input.Pointer): boolean {
+    if (!this.ghostCell || this.mode.kind === 'idle') return false;
+    const def = BUILDINGS[this.mode.type];
+    const grid = worldToGrid(pointer.worldX, pointer.worldY);
+    return (
+      grid.row >= this.ghostCell.row - 0.5 && grid.row < this.ghostCell.row + def.height + 0.5 &&
+      grid.col >= this.ghostCell.col - 0.5 && grid.col < this.ghostCell.col + def.width + 0.5
+    );
+  }
+
+  private isWallMode(): boolean {
+    return this.mode.kind === 'place' && this.mode.type === 'wall';
+  }
+
+  /** A press in wall mode starts painting a run of walls instead of panning. */
+  private startsPaint(pointer: Phaser.Input.Pointer): boolean {
+    if (!this.isWallMode()) return false;
+    this.painting = true;
+    this.painted.clear();
+    this.paintLast = null;
+    this.paintTo(pointer);
+    return true;
+  }
+
+  /** A press on the ghost drags it (touch); elsewhere it pans the map. */
+  private ghostDrag = false;
+  private startsGhostDrag(pointer: Phaser.Input.Pointer): boolean {
+    this.ghostDrag = this.mode.kind !== 'idle' && !this.isWallMode() && this.pointerInGhost(pointer);
+    return this.ghostDrag;
+  }
+
+  private stopPaint(): void {
+    this.painting = false;
+    this.paintLast = null;
+    this.ghostDrag = false;
+  }
+
+  private paintTo(pointer: Phaser.Input.Pointer): void {
+    const grid = worldToGrid(pointer.worldX, pointer.worldY);
+    const cell = {
+      row: Phaser.Math.Clamp(Math.floor(grid.row), 0, GRID_SIZE - 1),
+      col: Phaser.Math.Clamp(Math.floor(grid.col), 0, GRID_SIZE - 1),
+    };
+    const from = this.paintLast ?? cell;
+    if (this.paintLast && from.row === cell.row && from.col === cell.col) return;
+    this.paintLast = cell;
+    this.ghostCell = cell;
+    for (const step of gridLineCells(from.row, from.col, cell.row, cell.col)) {
+      const key = cellKey(step.row, step.col);
+      if (this.painted.has(key)) continue;
+      this.painted.add(key);
+      if (placementError(app.state, 'wall', step.row, step.col) !== null) continue;
+      if (buildBlocker(app.state, 'wall') !== null) {
+        if (this.painted.size === 1) app.toast(buildBlocker(app.state, 'wall') ?? '', 'error');
+        break;
+      }
+      sounds.play('place', 70);
+      void app.act({ type: 'place', buildingType: 'wall', row: step.row, col: step.col }, true);
+    }
+    this.refreshGhost();
+  }
+
+  private onPointerMove(pointer: Phaser.Input.Pointer): void {
+    if (this.mode.kind === 'idle') return;
+    if (this.painting && pointer.isDown) {
+      this.paintTo(pointer);
+      return;
+    }
+    // The ghost follows a hovering mouse, or a finger that grabbed it.
+    const follows = pointer.isDown ? this.ghostDrag : !pointer.wasTouch;
+    if (!follows || this.controller.dragging) return;
+    const cell = this.isWallMode()
+      ? { row: Phaser.Math.Clamp(Math.floor(worldToGrid(pointer.worldX, pointer.worldY).row), 0, GRID_SIZE - 1),
+          col: Phaser.Math.Clamp(Math.floor(worldToGrid(pointer.worldX, pointer.worldY).col), 0, GRID_SIZE - 1) }
+      : this.cellFor(this.mode.type, pointer.worldX, pointer.worldY);
+    if (this.ghostCell && cell.row === this.ghostCell.row && cell.col === this.ghostCell.col) return;
+    this.ghostCell = cell;
+    this.refreshGhost();
+  }
+
+  private confirmGhost(): void {
+    if (this.mode.kind === 'idle' || !this.ghostCell) return;
+    const { row, col } = this.ghostCell;
+    const mode = this.mode;
+    if (!this.ghostValid) {
+      const reason = mode.kind === 'move'
+        ? placementError(app.state, mode.type, row, col, mode.id)
+        : placementError(app.state, mode.type, row, col) ?? buildBlocker(app.state, mode.type);
+      app.toast(reason ?? 'Cannot place here', 'error');
+      sounds.play('error');
+      return;
+    }
+    if (mode.kind === 'move') {
+      void app.act({ type: 'move', buildingId: mode.id, row, col }).then((ok) => {
+        if (ok) sounds.play('place');
+      });
+      this.setMode({ kind: 'idle' });
+      return;
+    }
+    void app.act({ type: 'place', buildingType: mode.type, row, col }).then((ok) => {
+      if (ok) sounds.play('place');
+    });
+    this.setMode({ kind: 'idle' });
+  }
+
+  // ------------------------------------------------------------
+  // Taps
+  // ------------------------------------------------------------
+
+  private onTap(pointer: Phaser.Input.Pointer): void {
+    sounds.unlock();
+    if (this.mode.kind !== 'idle') {
+      if (this.isWallMode()) return; // the press already placed a wall
+      if (this.pointerInGhost(pointer)) {
+        this.confirmGhost();
+      } else {
+        this.ghostCell = this.cellFor(this.mode.type, pointer.worldX, pointer.worldY);
+        this.refreshGhost();
+      }
       return;
     }
 
-    this.removeBuilding(building);
+    const x = pointer.worldX;
+    const y = pointer.worldY;
+
+    // Collect bubbles float above their buildings; check them first.
+    for (const [id, bubble] of this.bubbles) {
+      if (!bubble.visible) continue;
+      const reach = 24 * bubble.scale;
+      if (Math.abs(x - bubble.x) < reach && Math.abs(y - bubble.y) < reach * 1.2) {
+        this.collect(id);
+        return;
+      }
+    }
+
+    const grid = worldToGrid(x, y);
+    for (const node of app.state.nodes) {
+      if (Math.abs(grid.row - (node.row + 0.5)) < 0.9 && Math.abs(grid.col - (node.col + 0.5)) < 0.9) {
+        void app.act({ type: 'gather', nodeId: node.id });
+        return;
+      }
+    }
+
+    const hit = this.buildingAt(x, y);
+    if (!hit) {
+      app.emit('select', null);
+      return;
+    }
+    if (this.bubbles.get(hit.id)?.visible) {
+      this.collect(hit.id);
+      return;
+    }
+    sounds.play('click');
+    app.emit('select', hit.id === this.selectedId ? null : hit.id);
   }
 
-  /**
-   * Find the building under a world-space point.
-   *
-   * Two-pass so selection is precise yet still catches the visible sprite:
-   *  1. The building whose footprint diamond contains the point — the exact
-   *     tiles it occupies on the ground (precise, no shadow/margin overreach).
-   *  2. Otherwise the building whose rendered sprite bounds contain the point —
-   *     the sprite rises above its footprint, so this catches a click on the
-   *     building art itself (important for small 1x1 buildings like walls).
-   * In each pass the frontmost (highest depth) match wins.
-   */
-  private findBuildingAt(worldX: number, worldY: number): Building | null {
-    const onFootprint = this.topmostBuilding((b) => this.pointInFootprint(b, worldX, worldY));
-    if (onFootprint) return onFootprint;
-
-    return this.topmostBuilding((b) => b.getBounds().contains(worldX, worldY));
+  private collect(buildingId: string): void {
+    void app.act({ type: 'collect', buildingId }, true).then((ok) => {
+      if (!ok) app.toast('Storage is full', 'error');
+    });
   }
 
-  /** Highest-depth building satisfying the predicate, or null. */
-  private topmostBuilding(predicate: (b: Building) => boolean): Building | null {
-    let best: Building | null = null;
+  /** The building under a world point: by footprint first, then by its art. */
+  private buildingAt(x: number, y: number): BuildingData | null {
+    const grid = worldToGrid(x, y);
+    const buildings = app.state.buildings;
+    for (const b of buildings) {
+      const def = BUILDINGS[b.type];
+      if (grid.row >= b.row && grid.row < b.row + def.height && grid.col >= b.col && grid.col < b.col + def.width) return b;
+    }
+    let best: BuildingData | null = null;
     let bestDepth = -Infinity;
-    for (const building of this.buildings) {
-      if (predicate(building) && building.depth >= bestDepth) {
-        best = building;
-        bestDepth = building.depth;
+    for (const b of buildings) {
+      const view = this.views.get(b.id);
+      if (!view) continue;
+      const def = BUILDINGS[b.type];
+      const halfWidth = (def.width + def.height) * TILE_WIDTH_HALF * 0.36;
+      const inside =
+        Math.abs(x - view.x) < halfWidth &&
+        y > view.y - view.topOffset * 0.92 &&
+        y < view.y + (def.width + def.height) * TILE_HEIGHT_HALF * 0.5;
+      if (inside && view.depth > bestDepth) {
+        best = b;
+        bestDepth = view.depth;
       }
     }
     return best;
   }
 
-  /** True when a world point lies inside a building's isometric footprint diamond. */
-  private pointInFootprint(building: Building, worldX: number, worldY: number): boolean {
-    const def = BUILDINGS[building.buildingType];
-    const halfW = ((def.width + def.height) * TILE_WIDTH_HALF) / 2;
-    const halfH = ((def.width + def.height) * TILE_HEIGHT_HALF) / 2;
-    const dx = worldX - building.x;
-    const dy = worldY - building.y;
-    return Math.abs(dx) / halfW + Math.abs(dy) / halfH <= 1;
-  }
+  // ------------------------------------------------------------
+  // Feedback
+  // ------------------------------------------------------------
 
-  /**
-   * Remove a building (online: ask server; offline: handle locally)
-   */
-  private removeBuilding(building: Building): void {
-    if (this.isOnline) {
-      // Server is authoritative: it removes the building and the change
-      // arrives back through state sync (syncBuildings).
-      networkService.removeBuilding(building.buildingId);
-      this.updateStatus(`Demolishing ${building.definition.name}...`);
-    } else {
-      this.removeBuildingLocally(building);
-      this.updateStatus(`Demolished ${building.definition.name}`);
+  private showResources(x: number, y: number, resources: ResourceCost | undefined): void {
+    if (!resources) return;
+    let line = 0;
+    for (const key of ['food', 'gold', 'oil'] as const) {
+      const amount = resources[key];
+      if (!amount) continue;
+      floatText(this, x, y - line * 18, `+${Math.floor(amount)}`, RESOURCE_COLORS[key], 17);
+      line++;
     }
   }
 
-  /**
-   * Remove a building locally (offline mode)
-   */
-  private removeBuildingLocally(building: Building): void {
-    const def = BUILDINGS[building.buildingType];
-
-    // Free the grid cells the building occupied
-    this.gridSystem.vacate(building.gridRow, building.gridCol, def.width, def.height);
-
-    // Remove from tracking structures and destroy the sprite
-    this.buildingMap.delete(building.buildingId);
-    this.buildings = this.buildings.filter((b) => b.buildingId !== building.buildingId);
-    building.destroy();
-
-    // Neighbouring walls may need to re-orient now this one is gone
-    this.refreshWalls();
-
-    // Persist the new layout
-    this.saveLayout();
-  }
-
-  /**
-   * Whether placing `type` at (row, col) would sit too close to an existing
-   * building (less than the required 1-cell gap). Fences are exempt.
-   */
-  private hasSpacingConflict(type: BuildingType, row: number, col: number): boolean {
-    const existing = this.buildings.map((b) => ({
-      type: b.buildingType,
-      row: b.gridRow,
-      col: b.gridCol,
-    }));
-    return findSpacingConflict(type, row, col, existing) !== null;
-  }
-
-  /**
-   * Place a building on the grid
-   */
-  private placeBuilding(type: BuildingType, row: number, col: number): void {
-    const def = BUILDINGS[type];
-
-    // Double-check placement is valid (bounds, occupancy, and spacing)
-    if (!this.gridSystem.canPlace(row, col, def.width, def.height)) {
-      return;
-    }
-    if (this.hasSpacingConflict(type, row, col)) {
-      this.updateStatus('Too close to another building - leave a 1-cell gap');
-      return;
-    }
-
-    if (this.isOnline) {
-      // Online mode: send request to server
-      networkService.placeBuilding(type, row, col);
-      // Building will be added when server confirms via state sync
-    } else {
-      // Offline mode: handle locally
-      this.placeBuildingLocally(type, row, col);
+  private showEvents(events: GameEvent[]): void {
+    if (this.asleep) return;
+    for (const event of events) {
+      const view = event.buildingId ? this.views.get(event.buildingId) : undefined;
+      const at = view
+        ? { x: view.x, y: view.y - view.topOffset * 0.6 }
+        : event.row !== undefined && event.col !== undefined
+          ? gridToWorld(event.row + 0.5, event.col + 0.5)
+          : null;
+      switch (event.type) {
+        case 'collected':
+        case 'gathered':
+        case 'refund':
+          if (at) this.showResources(at.x, at.y - 10, event.resources);
+          sounds.play('collect', 60);
+          break;
+        case 'built':
+          if (at && event.text !== 'placed') {
+            burst(this, at.x, at.y, { color: 0xffe27a, count: 14, speed: 90, size: 0.4, life: 700 });
+            floatText(this, at.x, at.y - 16, 'Built!', '#aef0a0', 18);
+            sounds.play('done', 300);
+          }
+          break;
+        case 'upgraded':
+          if (at) {
+            burst(this, at.x, at.y, { color: 0x7be0ff, count: 14, speed: 90, size: 0.4, life: 700 });
+            floatText(this, at.x, at.y - 16, 'Upgraded!', '#9fe3ff', 18);
+            sounds.play('upgrade', 300);
+          }
+          break;
+        case 'trained':
+          if (at) floatText(this, at.x, at.y - 10, 'Ready!', '#ffffff', 14);
+          break;
+        default:
+          break;
+      }
     }
   }
 
-  /**
-   * Place building locally (offline mode)
-   */
-  private placeBuildingLocally(type: BuildingType, row: number, col: number): void {
-    const def = BUILDINGS[type];
-
-    // Mark grid as occupied
-    this.gridSystem.occupy(row, col, def.width, def.height);
-
-    // Calculate screen position (centered over the footprint)
-    const centerRow = row + def.height / 2;
-    const centerCol = col + def.width / 2;
-    const screenPos = this.gridSystem.gridToScreen(centerRow, centerCol);
-
-    // Create building
-    const building = new Building(this, type, row, col, screenPos.x, screenPos.y);
-
-    // Sort by depth for correct rendering
-    building.setDepth(row + col);
-
-    this.buildings.push(building);
-    this.buildingMap.set(building.buildingId, building);
-
-    // Re-orient this wall and any neighbours into a continuous run
-    this.refreshWalls();
-
-    // Save layout
-    this.saveLayout();
+  private applyOverlayScale(force = false): void {
+    const zoom = this.cameras.main.zoom;
+    if (!force && zoom === this.lastZoom) return;
+    this.lastZoom = zoom;
+    const scale = Phaser.Math.Clamp(1 / zoom, 0.85, 2.2);
+    for (const view of this.views.values()) view.setOverlayScale(scale);
+    for (const bubble of this.bubbles.values()) bubble.setScale(scale);
   }
 
-  /**
-   * Save current layout to localStorage
-   */
-  private saveLayout(): void {
-    const layout: BaseLayout = {
-      buildings: this.buildings.map((b) => b.toData()),
-      lastSaved: Date.now(),
-    };
+  update(_time: number, delta: number): void {
+    const dt = Math.min(0.1, delta / 1000);
+    const now = app.now();
+    for (const view of this.views.values()) view.updateProgress(now);
+    this.updateVillagers(dt);
+    this.applyOverlayScale();
 
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(layout));
-    } catch (e) {
-      console.error('Failed to save layout:', e);
+    // Bubbles: refresh what is ready about twice a second, bob every frame.
+    this.bubbleClock += dt;
+    if (this.bubbleClock > 0.5) {
+      this.bubbleClock = 0;
+      this.refreshBubbles();
     }
-  }
-
-  /**
-   * Load layout from localStorage
-   */
-  private loadLayout(): void {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (!saved) return;
-
-      const layout: BaseLayout = JSON.parse(saved);
-
-      // Restore buildings
-      layout.buildings.forEach((data: BuildingData) => {
-        const def = BUILDINGS[data.type];
-
-        // Mark grid as occupied
-        this.gridSystem.occupy(data.row, data.col, def.width, def.height);
-
-        // Calculate screen position (centered over the footprint)
-        const centerRow = data.row + def.height / 2;
-        const centerCol = data.col + def.width / 2;
-        const screenPos = this.gridSystem.gridToScreen(centerRow, centerCol);
-
-        // Create building
-        const building = new Building(
-          this,
-          data.type,
-          data.row,
-          data.col,
-          screenPos.x,
-          screenPos.y,
-          data.id,
-          data.level || 1
-        );
-
-        building.setDepth(data.row + data.col);
-        this.buildings.push(building);
-      });
-
-      this.refreshWalls();
-      console.log(`Loaded ${layout.buildings.length} buildings from storage`);
-    } catch (e) {
-      console.error('Failed to load layout:', e);
-    }
-  }
-
-  /**
-   * Clear all buildings (for testing/reset)
-   */
-  public clearAllBuildings(): void {
-    this.buildings.forEach((b) => b.destroy());
-    this.buildings = [];
-    this.gridSystem.clearAll();
-    localStorage.removeItem(STORAGE_KEY);
-  }
-
-  /**
-   * Get all buildings (for testing)
-   */
-  public getBuildings(): Building[] {
-    return this.buildings;
-  }
-
-  /**
-   * Get grid system (for testing)
-   */
-  public getGridSystem(): GridSystem {
-    return this.gridSystem;
-  }
-
-  /**
-   * Initiate matchmaking
-   */
-  private findMatch(): void {
-    if (!this.isOnline) {
-      this.updateStatus('Cannot attack in offline mode');
-      return;
+    const bob = Math.sin(this.time.now / 260) * 3;
+    for (const [id, bubble] of this.bubbles) {
+      if (!bubble.visible) continue;
+      const view = this.views.get(id);
+      if (!view) continue;
+      const lift = bubble.getData('full') ? bob * 1.8 : bob;
+      bubble.y = view.y - view.topOffset - 14 * bubble.scale + lift;
     }
 
-    this.updateStatus('Searching for opponent...');
-    networkService.findMatch();
-  }
-
-  /**
-   * Handle successful match found
-   */
-  private handleMatchFound(attackerId: string, opponent: MatchFoundMessage['opponent']): void {
-    console.log(`Match found: ${opponent.username} with ${opponent.base.length} buildings`);
-    this.updateStatus(`Found opponent: ${opponent.username}`);
-
-    // Store opponent data for Battle scene (including attackerId for BattleRoom)
-    this.scene.start('Battle', {
-      attackerId,
-      opponentId: opponent.odId,
-      opponentUsername: opponent.username,
-      opponentBase: opponent.base,
-    });
+    // Keyboard panning.
+    const camera = this.cameras.main;
+    const speed = (520 * dt) / camera.zoom;
+    if (this.keys.left.isDown) camera.scrollX -= speed;
+    if (this.keys.right.isDown) camera.scrollX += speed;
+    if (this.keys.up.isDown) camera.scrollY -= speed;
+    if (this.keys.down.isDown) camera.scrollY += speed;
   }
 }

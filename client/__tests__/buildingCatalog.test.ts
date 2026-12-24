@@ -1,134 +1,101 @@
-/**
- * Building Catalog Tests - the data behind the "Add Building" menu.
- */
-
 import { describe, it, expect } from 'vitest';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import {
-  getBuildingCatalog,
-  getBuildingImageUrl,
-  getBuildingTexture,
-  hasBuildingImage,
-  colorToHex,
-  formatCost,
+  allBuildingTextures, artAgeFor, buildingCategory, colorToHex, getBuildingCatalog,
+  getBuildingImageUrl, getBuildingTexture, hasBuildingImage,
 } from '../src/game/ui/buildingCatalog';
-import { BUILDINGS, BUILDING_COSTS, AGE_ORDER } from '../../shared/constants';
 import { BUILDING_IMAGE_AGES } from '../src/game/ui/buildingImageManifest';
+import { AGE_ORDER, ALL_BUILDING_TYPES, BUILDINGS } from '../../shared/constants';
 import type { BuildingType } from '../../shared/types';
 
-describe('buildingCatalog', () => {
-  describe('getBuildingCatalog', () => {
-    const catalog = getBuildingCatalog();
+const PUBLIC = join(__dirname, '..', 'public');
 
-    it('includes every building type exactly once', () => {
-      const allTypes = Object.keys(BUILDINGS) as BuildingType[];
-      expect(catalog).toHaveLength(allTypes.length);
+describe('getBuildingCatalog', () => {
+  const catalog = getBuildingCatalog();
 
-      const catalogTypes = catalog.map((e) => e.type).sort();
-      expect(catalogTypes).toEqual([...allTypes].sort());
-    });
-
-    it('carries the correct name, size and cost for each entry', () => {
-      for (const entry of catalog) {
-        const def = BUILDINGS[entry.type];
-        expect(entry.name).toBe(def.name);
-        expect(entry.width).toBe(def.width);
-        expect(entry.height).toBe(def.height);
-        expect(entry.cost).toEqual(BUILDING_COSTS[entry.type]);
-      }
-    });
-
-    it('is sorted by age progression', () => {
-      for (let i = 1; i < catalog.length; i++) {
-        const prev = AGE_ORDER.indexOf(catalog[i - 1].age);
-        const curr = AGE_ORDER.indexOf(catalog[i].age);
-        expect(curr).toBeGreaterThanOrEqual(prev);
-      }
-    });
-
-    it('places known stone-age buildings first', () => {
-      const firstAge = catalog[0].age;
-      expect(firstAge).toBe('stone');
-      const stoneTypes = catalog.filter((e) => e.age === 'stone').map((e) => e.type);
-      expect(stoneTypes).toContain('townCenter');
-      expect(stoneTypes).toContain('house');
-      expect(stoneTypes).toContain('farm');
-    });
-
-    it('resolves an image url only for buildings that have a render', () => {
-      for (const entry of catalog) {
-        expect(entry.imageUrl).toBe(getBuildingImageUrl(entry.type));
-        expect(entry.color).toMatch(/^#[0-9a-f]{6}$/);
-        if (BUILDING_IMAGE_AGES[entry.type]) {
-          expect(entry.imageUrl).toBeDefined();
-        } else {
-          expect(entry.imageUrl).toBeUndefined();
-        }
-      }
-    });
+  it('lists every building except the Town Center', () => {
+    expect(catalog.map((entry) => entry.type).sort()).toEqual(
+      ALL_BUILDING_TYPES.filter((type) => type !== 'townCenter').sort()
+    );
   });
 
-  describe('getBuildingImageUrl', () => {
-    it('prefers the unlock age when art exists there', () => {
-      // townCenter and farm both have a stone-age render
-      expect(getBuildingImageUrl('townCenter')).toBe('assets/buildings/stone/romans/townCenter.png');
-      expect(getBuildingImageUrl('farm')).toBe('assets/buildings/stone/romans/farm.png');
-    });
-
-    it('falls back to an age that has art when the unlock age has none', () => {
-      // goldMine unlocks in bronze but is only rendered for medieval
-      expect(getBuildingImageUrl('goldMine')).toBe('assets/buildings/medieval/romans/goldMine.png');
-      expect(getBuildingImageUrl('tower')).toBe('assets/buildings/medieval/romans/tower.png');
-    });
-
-    it('returns undefined for buildings with no render', () => {
-      // No Blender model/render exists for these yet
-      expect(getBuildingImageUrl('blacksmith')).toBeUndefined();
-      expect(getBuildingImageUrl('castle')).toBeUndefined();
-      expect(getBuildingImageUrl('dataCentre')).toBeUndefined();
-    });
-
-    it('respects the nation argument', () => {
-      expect(getBuildingImageUrl('farm', 'greeks')).toBe('assets/buildings/stone/greeks/farm.png');
-    });
+  it('copies name, size and cost from the shared definitions', () => {
+    for (const entry of catalog) {
+      const def = BUILDINGS[entry.type];
+      expect(entry.name).toBe(def.name);
+      expect(entry.width).toBe(def.width);
+      expect(entry.height).toBe(def.height);
+      expect(entry.cost).toBe(def.cost);
+      expect(entry.age).toBe(def.availableFrom);
+    }
   });
 
-  describe('hasBuildingImage / getBuildingTexture', () => {
-    it('reports whether a building has a render', () => {
-      expect(hasBuildingImage('townCenter')).toBe(true);
-      expect(hasBuildingImage('goldMine')).toBe(true);
-      expect(hasBuildingImage('blacksmith')).toBe(false);
-    });
-
-    it('builds a stable texture key + url for rendered buildings', () => {
-      const tex = getBuildingTexture('barracks');
-      expect(tex).toEqual({
-        key: 'building-barracks',
-        url: 'assets/buildings/medieval/romans/barracks.png',
-      });
-    });
-
-    it('returns undefined texture for buildings with no render', () => {
-      expect(getBuildingTexture('castle')).toBeUndefined();
-    });
+  it('is sorted by age, then by name', () => {
+    for (let i = 1; i < catalog.length; i++) {
+      const before = AGE_ORDER.indexOf(catalog[i - 1].age);
+      const after = AGE_ORDER.indexOf(catalog[i].age);
+      expect(before).toBeLessThanOrEqual(after);
+      if (before === after) expect(catalog[i - 1].name.localeCompare(catalog[i].name)).toBeLessThanOrEqual(0);
+    }
   });
 
-  describe('colorToHex', () => {
-    it('formats numeric colors as zero-padded css hex', () => {
-      expect(colorToHex(0x8b4513)).toBe('#8b4513');
-      expect(colorToHex(0x0000ff)).toBe('#0000ff');
-      expect(colorToHex(0x000000)).toBe('#000000');
-    });
+  it('puts every building in a category', () => {
+    for (const type of ALL_BUILDING_TYPES) {
+      expect(['economy', 'army', 'defense', 'civic']).toContain(buildingCategory(type));
+    }
+    expect(buildingCategory('wall')).toBe('defense');
+    expect(buildingCategory('barracks')).toBe('army');
+    expect(buildingCategory('farm')).toBe('economy');
+  });
+});
+
+describe('colorToHex', () => {
+  it('pads to six digits', () => {
+    expect(colorToHex(0xff)).toBe('#0000ff');
+    expect(colorToHex(0x8b4513)).toBe('#8b4513');
+  });
+});
+
+describe('building art', () => {
+  it('has a sprite for every building', () => {
+    for (const type of ALL_BUILDING_TYPES) expect(hasBuildingImage(type), type).toBe(true);
   });
 
-  describe('formatCost', () => {
-    it('formats present resources with emoji', () => {
-      expect(formatCost({ gold: 150 })).toBe('💰150');
-      expect(formatCost({ gold: 1000, food: 500 })).toBe('💰1000  🍖500');
-      expect(formatCost({ gold: 10000, food: 6000, oil: 2000 })).toBe('💰10000  🍖6000  🛢️2000');
-    });
+  it('only lists files that exist', () => {
+    for (const texture of allBuildingTextures()) {
+      expect(existsSync(join(PUBLIC, texture.url)), texture.url).toBe(true);
+    }
+  });
 
-    it('shows Free for an empty cost', () => {
-      expect(formatCost({})).toBe('Free');
-    });
+  it('uses the newest art that is not from the future', () => {
+    // House art exists for stone, classical, medieval, industrial and digital.
+    expect(artAgeFor('house', 'stone')).toBe('stone');
+    expect(artAgeFor('house', 'iron')).toBe('stone');
+    expect(artAgeFor('house', 'classical')).toBe('classical');
+    expect(artAgeFor('house', 'gunpowder')).toBe('medieval');
+    expect(artAgeFor('house', 'digital')).toBe('digital');
+  });
+
+  it('falls back to the oldest art when the building is ahead of its art', () => {
+    // The tower is buildable from the Bronze Age but drawn for the medieval one.
+    expect(BUILDING_IMAGE_AGES.tower).toEqual(['medieval']);
+    expect(artAgeFor('tower', 'bronze')).toBe('medieval');
+  });
+
+  it('changes the Town Center with every age', () => {
+    const keys = AGE_ORDER.map((age) => getBuildingTexture('townCenter', age)?.key);
+    expect(new Set(keys).size).toBe(AGE_ORDER.length);
+  });
+
+  it('builds matching keys and urls', () => {
+    const texture = getBuildingTexture('farm', 'medieval');
+    expect(texture).toEqual({ key: 'building-farm-medieval', url: 'assets/buildings/medieval/romans/farm.png' });
+    expect(getBuildingImageUrl('farm', 'medieval')).toBe(texture?.url);
+  });
+
+  it('gives undefined for a type without art', () => {
+    expect(artAgeFor('nothing' as BuildingType, 'stone')).toBeUndefined();
+    expect(getBuildingTexture('nothing' as BuildingType, 'stone')).toBeUndefined();
   });
 });

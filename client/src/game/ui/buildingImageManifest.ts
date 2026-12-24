@@ -4,14 +4,23 @@
 import type { Age, BuildingType } from '@shared/types';
 
 export const BUILDING_IMAGE_AGES: Partial<Record<BuildingType, Age[]>> = {
+  airfield: ['modern'],
   barracks: ['medieval', 'digital'],
+  blacksmith: ['medieval'],
+  castle: ['medieval'],
+  dataCentre: ['digital'],
+  factory: ['industrial'],
   farm: ['stone', 'medieval'],
   goldMine: ['medieval'],
   house: ['stone', 'classical', 'medieval', 'industrial', 'digital'],
+  library: ['medieval'],
   market: ['medieval'],
+  oilWell: ['industrial'],
+  stable: ['medieval'],
   storage: ['medieval'],
   temple: ['medieval'],
   tower: ['medieval'],
   townCenter: ['stone', 'bronze', 'iron', 'classical', 'medieval', 'gunpowder', 'enlightenment', 'industrial', 'modern', 'digital'],
+  university: ['enlightenment'],
   wall: ['medieval'],
 };

@@ -8,7 +8,13 @@ export default defineConfig({
     },
   },
   server: {
-    port: 3000,
+    port: 11300,
+    strictPort: true,
+    fs: { allow: ['..'] },
+  },
+  preview: {
+    port: 11300,
+    strictPort: true,
   },
   build: {
     outDir: 'dist',

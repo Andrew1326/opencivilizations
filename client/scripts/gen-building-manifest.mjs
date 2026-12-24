@@ -36,6 +36,7 @@ const byType = {};
 for (const age of AGE_ORDER) {
   const nationDir = join(BUILDINGS_DIR, age, NATION);
   for (const type of listPng(nationDir)) {
+    if (type.includes('_')) continue; // variants (wall_corner) are not building types
     (byType[type] ??= []).push(age);
   }
 }

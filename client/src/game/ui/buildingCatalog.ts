@@ -1,24 +1,24 @@
 /**
- * Building Catalog - pure helpers describing every placeable building.
- *
- * Used by the "Add Building" menu to render all buildings with their image,
- * size and price. Kept free of DOM/Phaser so it can be unit-tested.
+ * Building Catalog - pure helpers describing every placeable building and the
+ * art that represents it. Kept free of DOM/Phaser so it can be unit-tested.
  */
 
-import type { Age, BuildingType, ResourceCost } from '@shared/types';
-import { BUILDINGS, BUILDING_COSTS, AGES, AGE_ORDER } from '@shared/constants';
+import type { Age, BuildingType } from '@shared/types';
+import { BUILDINGS, AGES, AGE_ORDER, ALL_BUILDING_TYPES } from '@shared/constants';
 import { BUILDING_IMAGE_AGES } from './buildingImageManifest';
+
+export type BuildingCategory = 'economy' | 'army' | 'defense' | 'civic';
 
 export interface CatalogEntry {
   type: BuildingType;
   name: string;
+  description: string;
   width: number;
   height: number;
-  cost: ResourceCost;
+  cost: number;
   age: Age;
   ageName: string;
-  /** Resolved sprite URL, or undefined when no render exists for this building. */
-  imageUrl?: string;
+  category: BuildingCategory;
   /** CSS hex color used as a fallback swatch when no image is available. */
   color: string;
 }
@@ -29,15 +29,18 @@ export interface BuildingTexture {
   url: string;
 }
 
-/**
- * The age whose render set is most complete; used as the primary fallback when
- * a building has no art at its own unlock age.
- */
-const FALLBACK_ART_AGE: Age = 'medieval';
+const NATION_ART = 'romans';
 
-/** The age a building first becomes available (defaults to the earliest age). */
-function buildingAge(type: BuildingType): Age {
-  return BUILDINGS[type].availableFrom ?? AGE_ORDER[0];
+const CATEGORY: Record<BuildingType, BuildingCategory> = {
+  townCenter: 'civic', house: 'economy', farm: 'economy', goldMine: 'economy',
+  oilWell: 'economy', storage: 'economy', market: 'economy', dataCentre: 'economy',
+  barracks: 'army', stable: 'army', factory: 'army', airfield: 'army', blacksmith: 'army',
+  wall: 'defense', tower: 'defense', castle: 'defense',
+  temple: 'civic', library: 'civic', university: 'civic',
+};
+
+export function buildingCategory(type: BuildingType): BuildingCategory {
+  return CATEGORY[type];
 }
 
 /** Convert a Phaser numeric color (0xRRGGBB) to a CSS hex string. */
@@ -45,70 +48,73 @@ export function colorToHex(color: number): string {
   return `#${color.toString(16).padStart(6, '0')}`;
 }
 
-/** Build the sprite path for a building at a specific age and nation. */
-function imagePath(age: Age, type: BuildingType, nation: string): string {
-  return `assets/buildings/${age}/${nation}/${type}.png`;
+function imagePath(age: Age, type: BuildingType): string {
+  return `assets/buildings/${age}/${NATION_ART}/${type}.png`;
 }
 
 /**
- * Pick the age whose render best represents a building: prefer its own unlock
- * age, then the most complete fallback set, then any other age that has art.
- * Returns undefined when no render exists (per the generated manifest).
+ * Which rendered age to show for a building while the player is in `age`:
+ * the newest art that is not from the future, otherwise the oldest there is.
+ * Returns undefined when the building has no render at all.
  */
-function resolveImageAge(type: BuildingType): Age | undefined {
+export function artAgeFor(type: BuildingType, age: Age): Age | undefined {
   const available = BUILDING_IMAGE_AGES[type];
   if (!available || available.length === 0) return undefined;
-
-  const preference: Age[] = [buildingAge(type), FALLBACK_ART_AGE, ...AGE_ORDER];
-  for (const age of preference) {
-    if (available.includes(age)) return age;
+  const current = AGE_ORDER.indexOf(age);
+  let best: Age | undefined;
+  for (const candidate of available) {
+    if (AGE_ORDER.indexOf(candidate) <= current) best = candidate;
   }
-  return available[0];
+  return best ?? available[0];
 }
 
 /** True when a rendered sprite exists for this building. */
 export function hasBuildingImage(type: BuildingType): boolean {
-  return resolveImageAge(type) !== undefined;
+  return (BUILDING_IMAGE_AGES[type]?.length ?? 0) > 0;
+}
+
+/** Sprite URL for a building as it looks in `age`, or undefined without art. */
+export function getBuildingImageUrl(type: BuildingType, age: Age = BUILDINGS[type].availableFrom): string | undefined {
+  const artAge = artAgeFor(type, age);
+  return artAge ? imagePath(artAge, type) : undefined;
+}
+
+/** Phaser texture key + URL for a building as it looks in `age`. */
+export function getBuildingTexture(type: BuildingType, age: Age = BUILDINGS[type].availableFrom): BuildingTexture | undefined {
+  const artAge = artAgeFor(type, age);
+  return artAge ? { key: `building-${type}-${artAge}`, url: imagePath(artAge, type) } : undefined;
+}
+
+/** Every building texture that exists, for preloading. */
+export function allBuildingTextures(): BuildingTexture[] {
+  const list: BuildingTexture[] = [];
+  for (const type of ALL_BUILDING_TYPES) {
+    for (const age of BUILDING_IMAGE_AGES[type] ?? []) {
+      list.push({ key: `building-${type}-${age}`, url: imagePath(age, type) });
+    }
+  }
+  return list;
 }
 
 /**
- * Resolve the best sprite URL for a building, or undefined if it has no render.
- * Backed by the generated manifest, so it never points at a missing file.
+ * The full catalog, sorted by age then name so the menu reads as a tech tree.
+ * The Town Center is not buildable and is left out.
  */
-export function getBuildingImageUrl(type: BuildingType, nation: string = 'romans'): string | undefined {
-  const age = resolveImageAge(type);
-  return age ? imagePath(age, type, nation) : undefined;
-}
-
-/**
- * Phaser texture key + URL for a building's canvas sprite, or undefined when
- * the building has no render.
- */
-export function getBuildingTexture(type: BuildingType, nation: string = 'romans'): BuildingTexture | undefined {
-  const url = getBuildingImageUrl(type, nation);
-  return url ? { key: `building-${type}`, url } : undefined;
-}
-
-/**
- * Build the full catalog, sorted by age progression then by name so the
- * menu reads as a natural tech tree.
- */
-export function getBuildingCatalog(nation: string = 'romans'): CatalogEntry[] {
-  const types = Object.keys(BUILDINGS) as BuildingType[];
-
-  return types
+export function getBuildingCatalog(): CatalogEntry[] {
+  return ALL_BUILDING_TYPES
+    .filter((type) => type !== 'townCenter')
     .map((type): CatalogEntry => {
       const def = BUILDINGS[type];
-      const age = buildingAge(type);
       return {
         type,
         name: def.name,
+        description: def.description,
         width: def.width,
         height: def.height,
-        cost: BUILDING_COSTS[type] ?? {},
-        age,
-        ageName: AGES[age].name,
-        imageUrl: getBuildingImageUrl(type, nation),
+        cost: def.cost,
+        age: def.availableFrom,
+        ageName: AGES[def.availableFrom].name,
+        category: CATEGORY[type],
         color: colorToHex(def.color),
       };
     })
@@ -116,13 +122,4 @@ export function getBuildingCatalog(nation: string = 'romans'): CatalogEntry[] {
       const ageDiff = AGE_ORDER.indexOf(a.age) - AGE_ORDER.indexOf(b.age);
       return ageDiff !== 0 ? ageDiff : a.name.localeCompare(b.name);
     });
-}
-
-/** Format a cost as a compact emoji string, e.g. "💰150 🍖50". */
-export function formatCost(cost: ResourceCost): string {
-  const parts: string[] = [];
-  if (cost.gold) parts.push(`💰${cost.gold}`);
-  if (cost.food) parts.push(`🍖${cost.food}`);
-  if (cost.oil) parts.push(`🛢️${cost.oil}`);
-  return parts.length > 0 ? parts.join('  ') : 'Free';
 }

@@ -1,27 +1,28 @@
 # Backlog
 
-## Phase 2: The Economist (Resource Loop)
-- [x] Implement Server Backend
-- [x] Create User Accounts and Database connectivity
-- [x] Implement Resource Generation (server-calculated based on time)
-- [x] Implement Construction Timers (server-validated)
-
-## Phase 3: The General (Combat & AI)
-- [x] Create Unit Entities with Finite State Machines (Idle, Move, Attack, Die)
-- [x] Implement Pathfinding (A*) around walls and obstacles
-- [x] Implement Combat Logic (range checks, damage calculation, HP)
-- [x] Build Attack loop (load enemy base, spawn troops, calculate result)
-
 ## Phase 4: The Emperor (Multiplayer & Polish)
-- [x] Matchmaking (find players' bases from DB to attack)
-- [ ] Replay System (record unit spawn coordinates and timing)
-- [ ] Alliances (chat system, troop donations)
-- [ ] Art Polish (particle effects, UI animations)
+- [x] Matchmaking (other players, computer rivals as a fallback)
+- [x] Replay system (battles are stored as deployment recordings)
+- [x] Art polish (effects, interface, sprites for every building and troop)
+- [x] Alliances (chat, troop requests and donations)
+- [x] Carry a settlement to another device (code in Settings)
+- [ ] Accounts with a password or e-mail
 
-## Technical Debt
-(empty)
+## Rules: known limits
+- [ ] The whole base is visible before the first troop is dropped, so an attack can be worked out offline within the five-minute scouting limit. Inherent to battles played on the client.
+- [ ] Moving a building is free and unlimited (by design for now)
+- [ ] Donated troops may take an army above its space; they only block further training
+
+## Technical
+- [ ] More than one server instance (player lock and online list are in process memory)
+- [ ] Send state changes instead of the full state once states grow (replays ride along today)
+- [ ] Nation-specific building art (every nation uses the same set)
+- [ ] Per-age art for buildings that have a single render
+- [ ] Music
 
 ## Ideas (Unsorted)
-- Mobile optimization (object pooling, texture atlases)
-- Nation-specific bonuses and tech trees
+- World map with resource camps to capture
 - Seasonal events and rewards
+- Wonders: one unique building per age
+- Defensive troops garrisoned in the castle
+- Alliance wars, alliance ranking, co-leaders

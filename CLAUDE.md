@@ -57,38 +57,37 @@ gemini "Read docs/architecture.md. Plan: [TASK]"
 ## Project Structure
 
 ```
+shared/             # The rules. Pure TypeScript, used by client and server
+  constants.ts      # Every number: buildings, units, ages, nations
+  types.ts          # State, actions, battle and network types
+  game/             # state, actions, formulas, battle, bases, raids, quests, alliances
+
 client/
   src/
-    assets/         # Sprites, tiles, audio
+    app.ts          # Backend + event bus shared by scenes and interface
+    net/            # LocalBackend (offline) and RemoteBackend (server)
     game/
-      scenes/       # Phaser scenes (MainMap, Battle, Loading)
-      entities/     # Buildings, Units, Projectiles
-      systems/      # Pathfinding, Grid, Input
-    ui/             # React/Vue overlays
+      scenes/       # Boot, MainMap, Battle
+      entities/     # Building and unit sprites
+      systems/      # Wall tiling, grid line
+    ui/             # HTML interface: hud, panels, battleHud, icons, style.css
 
 server/
   src/
-    rooms/          # Colyseus game rooms
-    models/         # MongoDB schemas
-    mechanics/      # Authoritative game logic
+    rooms/          # Colyseus room (thin)
+    game/           # GameSession, AllianceHub, payload validation, locks
+    store/          # MongoDB and in-memory stores (players, alliances)
+  __tests__/core/   # Tests of the shared rules
 
-shared/
-  constants.ts      # Building costs, unit stats
-  types.ts          # Shared interfaces
+blender/            # Scripts that model and render the sprites
 
 docs/
   architecture.md   # System architecture
-  planning/
-    sprint.md       # Current sprint tasks
-    backlog.md      # Future work
-    stories/        # Feature specifications
-
-.claude/
-  agents/           # Native Claude agents
-  skills/           # Auto-applied knowledge
-  commands/         # Slash commands
-  hooks/            # Event triggers
+  planning/         # sprint.md, backlog.md, stories/
 ```
+
+Run: `cd client && npm run dev` (http://localhost:11300, offline if no server),
+`cd server && npm run dev` (port 2567; MongoDB via `docker compose up -d`, or `MONGODB_URI=memory`).
 
 ## Key Documents
 
@@ -105,10 +104,9 @@ docs/
 | Component | Technology |
 |-----------|------------|
 | Game Engine | Phaser 3 |
-| UI Framework | React or Vue |
+| UI | Plain HTML/CSS over the canvas |
 | Backend | Node.js + Colyseus |
 | Database | MongoDB |
-| Cache | Redis |
 | Language | TypeScript (strict) |
 
 ## Core Principle: Authoritative Server
@@ -127,9 +125,10 @@ sendToServer({ action: 'collect', buildingId: 'farm1' });
 ## Code Standards
 
 - TypeScript strict mode
+- Rules go in `shared/game` as pure functions; never duplicate one in the client or server
 - Server validates all player actions
 - Client displays state, captures input
-- Colyseus for state synchronization
+- Colyseus messages carry actions and full state snapshots
 - MongoDB for persistence
 
 ## Isometric Grid
@@ -160,7 +159,7 @@ function isometricToCartesian(isoX: number, isoY: number) {
 | Building | Structure on the grid |
 | Unit | Trainable troop with AI |
 | Resource | Food, Gold, Oil |
-| Age | Technology era (Stone → Space) |
+| Age | Technology era (Stone → Digital) |
 | Nation | Civilization with unique bonuses |
 
 ## Git Guidelines

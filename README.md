@@ -1,135 +1,105 @@
-# OpenCivilizations (Web-Based MMORTS)
+# OpenCivilizations
 
-**OpenCivilizations** is a browser-based strategy game inspired by *DomiNations*. Players build a civilization from the Stone Age to the Space Age, manage resources, design defensive layouts, and conquer rival nations in real-time or asynchronous battles.
+A browser strategy game in the base-building genre (inspired by games like *DomiNations*, with its own name, art, units, balance and campaign). Found a settlement in the Stone Age, grow its economy, lead it through ten ages, raise an army and raid rival bases.
 
-## 🎮 Core Features
+It runs in any modern browser, on desktop and on phones, online against a server or offline with the save kept in the browser.
 
-*   **Base Building:** Isometric grid-based placement of buildings, walls, and roads.
-*   **Civilization Progression:** Research tech trees to advance through historical Ages (Bronze, Iron, Classical, etc.).
-*   **Economy:** Resource management (Food, Gold, Oil) with real-time accumulation and storage limits.
-*   **Combat System:**
-    *   **Unit Training:** Barracks logic and troop capacity.
-    *   **Pathfinding:** A* algorithm for units navigating walls and obstacles.
-    *   **PvP:** Asynchronous multiplayer (attack other players' base layouts).
-*   **Nations:** Selectable civilizations (e.g., Romans, British, Japanese) with unique stat multipliers.
-*   **Cross-Platform:** Runs in any modern web browser (Desktop & Mobile).
+## Play it
 
-## 🛠 Technology Stack
+```bash
+# 1. Client only: offline game, saved in this browser
+cd client
+npm install
+npm run dev            # http://localhost:11300
+```
 
-### Frontend (The Game Client)
-*   **Language:** [TypeScript](https://www.typescriptlang.org/) (Strict typing is essential for complex game logic).
-*   **Game Engine:** [Phaser 3](https://phaser.io/)
-    *   *Why?* It has excellent support for 2D sprites, isometric plugins, and input handling. It is lightweight compared to Unity/Unreal but powerful enough for a game like this.
-*   **UI Framework:** [React](https://react.dev/) or [Vue](https://vuejs.org/) (Overlaid on top of the Canvas).
-    *   *Why?* Handling complex menus (Tech trees, Inventory, Chat) is painful in a game canvas. Using HTML/DOM overlays is cleaner and more accessible.
-*   **State Management:** [Redux](https://redux.js.org/) or [Zustand](https://github.com/pmndrs/zustand).
+With no server running the game starts in offline mode by itself. `?offline` in the address forces it.
 
-### Backend (The Server)
-*   **Runtime:** [Node.js](https://nodejs.org/)
-*   **Framework:** [Colyseus](https://colyseus.io/) or [Socket.io](https://socket.io/)
-    *   *Why?* Colyseus is specifically built for multiplayer games and handles state synchronization automatically.
-*   **Database:** [MongoDB](https://www.mongodb.com/)
-    *   *Why?* Storing complex JSON objects (user base layouts, building coordinates) is native to Mongo.
-*   **Caching:** [Redis](https://redis.io/) (For leaderboards and session management).
+```bash
+# 2. With the server: accounts, rival players, leaderboard
+docker compose up -d   # MongoDB on 127.0.0.1:27037 (from the repo root)
+cd server
+npm install
+npm run dev            # ws://localhost:2567
 
-## 📂 Project Structure Suggestion
+cd ../client
+npm run dev            # connects to the server on the same host
+```
+
+No Docker? `MONGODB_URI=memory npm run dev` runs the server without a database (nothing is saved between restarts).
+
+```bash
+# 3. One port, production style
+cd client && npm run build
+cd ../server && npm run build && npm start   # serves the built client and the game on :2567
+```
+
+Settings live in `server/.env` (see `server/.env.example`) and, for the client, `VITE_SERVER_URL` if the server is somewhere else.
+
+## How the game works
+
+- **Base.** Place buildings on a 40×40 isometric field. Buildings cost gold and need a free worker; houses add workers. Walls are drawn by dragging.
+- **Economy.** Farms, gold mines and (later) oil wells fill up over time; tap the bubble to collect. Storage is limited by the Town Center's age and by storehouses. Berry bushes and ore appear around the field to gather.
+- **Ages.** Ten ages from Stone to Digital. Each one raises level caps and building limits and unlocks new buildings. The Town Center's look changes with the age.
+- **Army.** Warriors, archers and catapults from the barracks, cavalry from the stable, tanks from the factory, bombers from the airfield. Troops that survive a battle come home.
+- **Battles.** Scout a base, then drop troops around it. They pick targets and find their own way; walls must be broken or shot over. Stars: half the base, the Town Center, everything. Battles last up to three minutes.
+- **Campaign.** 18 missions of growing strength, each paying loot and crowns.
+- **Raids.** Scout rivals of about your strength (other players online, computer rivals otherwise), win medals, take loot. Being raided gives you a shield.
+- **Growth.** Blacksmith improves troops, library and university research eight technologies, the temple gives timed blessings, the market trades resources. 33 goals guide a new player and pay crowns, which finish timers early.
+- **Nations.** Eight nations with different bonuses, chosen at the start.
+- **Alliances** (online). Found or join an alliance of up to 25 players, chat, ask for troops and give yours to others.
+- **Another device.** Settings shows a code for your settlement; enter it on another device to carry on there.
+
+## Layout
 
 ```text
-/
-├── client/                 # Frontend (Phaser + React)
-│   ├── src/
-│   │   ├── assets/         # Sprites, Isometric tiles, Audio
-│   │   ├── game/           # Phaser Game Logic
-│   │   │   ├── scenes/     # MainMap, BattleScene, Loading
-│   │   │   ├── entities/   # Buildings, Units, Projectiles
-│   │   │   └── systems/    # Pathfinding, GridSystem, Input
-│   │   └── ui/             # React overlays (HUD, Menus)
-├── server/                 # Backend (Node.js)
-│   ├── src/
-│   │   ├── rooms/          # Game room logic (Colyseus)
-│   │   ├── models/         # Database schemas (User, Base, Clan)
-│   │   └── mechanics/      # Verification logic (prevent cheating)
-└── shared/                 # Shared Types/Config (TypeScript)
-    ├── constants.ts        # Building costs, Unit stats
-    └── types.ts            # Interfaces for API responses
+shared/            the game itself: pure, deterministic TypeScript used by both sides
+  constants.ts       every number: buildings, units, ages, nations, costs
+  types.ts           state, actions, battle and network message types
+  game/
+    state.ts         new game, timers, migration
+    actions.ts       everything a player can do, validated
+    formulas.ts      costs, caps, rates, bonuses
+    battle.ts        the battle simulation (fixed 20 ticks/s, seeded)
+    bases.ts         campaign missions and generated rival bases
+    raids.ts         battle setup and outcome
+    alliances.ts     alliances, chat and troop donations
+    quests.ts        goals
+client/            Phaser 3 scenes + plain HTML interface
+  src/game/          scenes (Boot, MainMap, Battle), sprites, camera, terrain, effects
+  src/ui/            HUD, panels, battle interface, icons, styles
+  src/net/           LocalBackend (offline) and RemoteBackend (server)
+server/            Node + Colyseus + MongoDB
+  src/game/          GameSession: one player's logic on the shared core
+  src/rooms/         the Colyseus room (thin)
+  src/store/         MongoDB and in-memory stores for players and alliances
+blender/           scripts that model and render every sprite
+docs/              architecture and planning
 ```
 
-## 🚀 Implementation Roadmap
+The client never decides anything. It sends actions; the server applies them with the same shared code the offline mode uses. A battle is played on the client and sent as a recording of deployments, which the server re-runs to check the result. The same recording is the replay.
 
-### Phase 1: The Architect (Base Building MVP)
-*   [ ] Set up Phaser 3 with an Isometric Plugin.
-*   [ ] Implement a **Grid System** (conversion between Screen X/Y and Grid Row/Col).
-*   [ ] Create **Building Entities** (Town Center, House, Farm).
-*   [ ] Implement **Placement Logic** (Check for collisions, snap to grid).
-*   [ ] Save/Load base layout to `localStorage` (temporary persistence).
+## Tests
 
-### Phase 2: The Economist (Resource Loop)
-*   [ ] Implement the **Server Backend**.
-*   [ ] Create User Accounts and Database connectivity.
-*   [ ] Implement **Resource Generation** (Farms produce X gold per hour).
-    *   *Note:* The server must calculate resources based on `(CurrentTime - LastLoginTime)` to prevent client-side hacking.
-*   [ ] Implement **Construction Timers** (Buildings take time to upgrade).
-
-### Phase 3: The General (Combat & AI)
-*   [ ] Create **Unit Entities** with Finite State Machines (Idle, Move, Attack, Die).
-*   [ ] Implement **Pathfinding (A*)**. Units must find the path to the nearest target while avoiding walls.
-*   [ ] Implement **Combat Logic** (Range checks, Damage calculation, HP updates).
-*   [ ] Build the "Attack" loop: Load a generic enemy base -> Spawn troops -> Calculate result.
-
-### Phase 4: The Emperor (Multiplayer & Polish)
-*   [ ] **Matchmaking:** Find other players' base data from the DB to attack.
-*   [ ] **Replay System:** Record unit spawn coordinates and timing to replay attacks for defenders.
-*   [ ] **Alliances:** Chat system and donating troops.
-*   [ ] **Art Polish:** Add particle effects (fire, explosions) and UI animations.
-
-## 📐 Technical Implementation Details
-
-### 1. Isometric Projection Formula
-To render a 2D grid like 3D, use these helper functions:
-```typescript
-// Convert Grid coordinates to Screen coordinates
-function cartesianToIsometric(cartPt: {x: number, y: number}){
-    return {
-        x: (cartPt.x - cartPt.y) * TILE_WIDTH_HALF,
-        y: (cartPt.x + cartPt.y) * TILE_HEIGHT_HALF
-    };
-}
-
-// Convert Screen coordinates to Grid coordinates (for mouse clicks)
-function isometricToCartesian(isoPt: {x: number, y: number}){
-    return {
-        x: (isoPt.x / TILE_WIDTH_HALF + isoPt.y / TILE_HEIGHT_HALF) / 2,
-        y: (isoPt.y / TILE_HEIGHT_HALF - (isoPt.x / TILE_WIDTH_HALF)) / 2
-    };
-}
+```bash
+cd client && npm run build && npm test     # typecheck, bundle, unit tests
+cd server && npm run build && npm test     # includes the whole shared core
+cd server && npm run balance               # plays the campaign headless and prints results
 ```
 
-### 2. Preventing Cheating (Authoritative Server)
-Never trust the client.
-*   **Bad:** Client says "I finished building the Town Hall instantly."
-*   **Good:** Client says "I want to finish the building." Server checks if the user has enough Gems. If yes, Server updates DB and tells Client "Success".
+## Art
 
-### 3. Pathfinding
-Use a library like `easystarjs` for the frontend.
-*   Walls are "non-walkable" nodes.
-*   Gates are "walkable" only if destroyed.
-*   Units update their path every X seconds or when a target is destroyed.
+Every building, prop and unit is modelled in code and rendered with Blender (`blender/`), then cropped into `client/public/assets`. After adding building art run `node client/scripts/gen-building-manifest.mjs`.
 
-## 🎨 Asset Resources
-*   **Kenney Assets:** Free isometric starter packs.
-*   **OpenGameArt.org:** Search for "RTS" or "Isometric".
+```bash
+blender --background --python blender/render_building.py -- --age medieval --building castle --no-ground --no-shadow
+blender --background --python blender/render_unit.py -- --unit warrior --anim move
+python3 blender/render_props.py                      # trees, rubble, scaffolding…
+python3 blender/crop_building_assets.py              # crop new building renders
+```
 
-## 🤝 Contributing
-1.  Fork the repo
-2.  Create your feature branch (`git checkout -b feature/NewWonder`)
-3.  Commit your changes
-4.  Push to the branch
-5.  Open a Pull Request
+Set `CYCLES_DEVICE=CPU` to keep the GPU free while rendering.
 
----
+## Not built yet
 
-### ⚠️ Challenges to Anticipate
-
-1.  **Depth Sorting:** In isometric games, rendering order is critical. Buildings "lower" on the screen must be drawn *in front of* buildings "higher" on the screen. Phaser handles this, but you need to manage the `depth` property of sprites carefully.
-2.  **Database Concurrency:** If a player is online and gets attacked by another player at the same time, you need a locking mechanism (e.g., "Under Attack" shield) so their data isn't corrupted.
-3.  **Mobile Performance:** WebGL is fast, but handling 100+ units on a mobile browser requires optimization (object pooling, texture atlases).
+Accounts with a password or e-mail (a settlement is tied to the code in the browser), more than one server instance, music, paid currency. See `docs/planning/backlog.md`.

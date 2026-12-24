@@ -1,0 +1,15 @@
+# MongoDB for the game server.
+#   docker compose up -d      start
+#   docker compose down       stop (data stays in the volume)
+services:
+  mongo:
+    image: mongo:8
+    container_name: dominations-mongo
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27037:27017"
+    volumes:
+      - dominations-mongo-data:/data/db
+
+volumes:
+  dominations-mongo-data:

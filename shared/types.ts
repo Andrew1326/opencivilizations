@@ -3,7 +3,7 @@
  */
 
 // ============================================================
-// Building Types
+// Basics
 // ============================================================
 
 export type BuildingType =
@@ -12,10 +12,6 @@ export type BuildingType =
   | 'blacksmith' | 'market' | 'temple' | 'library'
   | 'stable' | 'castle' | 'university' | 'factory'
   | 'airfield' | 'dataCentre';
-
-// ============================================================
-// Age & Nation Types
-// ============================================================
 
 export type Age =
   | 'stone' | 'bronze' | 'iron' | 'classical' | 'medieval'
@@ -28,83 +24,6 @@ export type Nation =
 export type NationBonusType =
   | 'resourceProduction' | 'buildSpeed' | 'unitTraining'
   | 'combatDamage' | 'buildingHp' | 'lootBonus' | 'storageCapacity';
-
-export interface NationBonus {
-  type: NationBonusType;
-  value: number;        // Percentage modifier (e.g., 10 = +10%)
-  description: string;
-}
-
-export interface NationDefinition {
-  id: Nation;
-  name: string;
-  description: string;
-  colorPalette: {
-    primary: string;    // Hex color
-    secondary: string;
-    accent: string;
-  };
-  bonuses: NationBonus[];
-}
-
-export interface AgeDefinition {
-  id: Age;
-  name: string;
-  era: string;           // Display category (e.g., "Ancient", "Medieval", "Modern")
-  order: number;         // 0-9 for sorting
-  unlocksBuildings: BuildingType[];
-  advanceCost: ResourceCost;
-  advanceTime: number;   // Seconds to advance to this age
-  resourceCapMultiplier: number;   // Multiplied against base resource cap
-  buildingStatMultiplier: number;  // HP/damage scale factor for this age
-}
-
-export interface BuildingData {
-  id: string;
-  type: BuildingType;
-  row: number;
-  col: number;
-  level: number;
-  constructionStartedAt?: number;  // Timestamp when construction started
-  constructionEndsAt?: number;     // Timestamp when construction completes
-  hp?: number;                     // Current HP (used in combat)
-  maxHp?: number;                  // Max HP (used in combat)
-}
-
-export interface BaseLayout {
-  buildings: BuildingData[];
-  lastSaved: number;
-}
-
-export interface GridPosition {
-  row: number;
-  col: number;
-}
-
-export interface ScreenPosition {
-  x: number;
-  y: number;
-}
-
-export interface BuildingDefinition {
-  type: BuildingType;
-  name: string;
-  width: number;           // Grid tiles wide
-  height: number;          // Grid tiles tall
-  color: number;           // Placeholder color until sprites
-  maxLevel: number;        // Maximum upgrade level
-  buildTime: number;       // Base construction time in seconds
-  hp: number;              // Base HP for combat
-  produces?: ResourceType; // Resource this building produces
-  productionRate?: number; // Units per hour at level 1
-  isDefensive?: boolean;   // True for walls, towers, etc.
-  availableFrom?: Age;     // First age this building is available (default: 'stone')
-  allowAdjacent?: boolean; // Fences/walls: may be placed flush (skip the 1-cell spacing rule)
-}
-
-// ============================================================
-// Resource Types
-// ============================================================
 
 export type ResourceType = 'food' | 'gold' | 'oil';
 
@@ -120,240 +39,476 @@ export interface ResourceCost {
   oil?: number;
 }
 
-// ============================================================
-// Player Types
-// ============================================================
-
-export interface PlayerData {
-  id: string;
-  username: string;
-  resources: Resources;
-  resourcesLastUpdated: number;  // Timestamp for offline resource calculation
-  buildings: BuildingData[];
-  createdAt: number;
-}
-
-// ============================================================
-// Network Messages (Client -> Server)
-// ============================================================
-
-export interface PlaceBuildingMessage {
-  type: 'placeBuilding';
-  buildingType: BuildingType;
+export interface GridPosition {
   row: number;
   col: number;
 }
 
-export interface CollectResourcesMessage {
-  type: 'collectResources';
+export interface ScreenPosition {
+  x: number;
+  y: number;
 }
-
-export interface CancelConstructionMessage {
-  type: 'cancelConstruction';
-  buildingId: string;
-}
-
-export interface RemoveBuildingMessage {
-  type: 'removeBuilding';
-  buildingId: string;
-}
-
-export type ClientMessage =
-  | PlaceBuildingMessage
-  | CollectResourcesMessage
-  | CancelConstructionMessage
-  | RemoveBuildingMessage;
 
 // ============================================================
-// Network Messages (Server -> Client)
+// Definitions (static game data)
 // ============================================================
 
-export interface StateUpdateMessage {
-  type: 'stateUpdate';
-  resources: Resources;
-  buildings: BuildingData[];
+export interface NationBonus {
+  type: NationBonusType;
+  value: number;        // Percentage modifier (e.g., 10 = +10%)
+  description: string;
 }
 
-export interface ErrorMessage {
-  type: 'error';
-  code: string;
-  message: string;
+export interface NationDefinition {
+  id: Nation;
+  name: string;
+  description: string;
+  colorPalette: { primary: string; secondary: string; accent: string };
+  bonuses: NationBonus[];
 }
 
-export interface BuildingPlacedMessage {
-  type: 'buildingPlaced';
-  building: BuildingData;
+export interface AgeDefinition {
+  id: Age;
+  name: string;
+  era: string;
+  order: number;
+  unlocksBuildings: BuildingType[];
+  advanceCost: ResourceCost;
+  advanceTime: number;            // seconds
+  storageCap: number;             // food/gold the Town Center itself can hold
+  oilCap: number;                 // oil the Town Center itself can hold
+  townCenterHp: number;
 }
 
-export interface ConstructionCompleteMessage {
-  type: 'constructionComplete';
-  buildingId: string;
+export interface DefenseStats {
+  damage: number;        // per shot at level 1
+  range: number;         // tiles, measured from the building centre
+  attackSpeed: number;   // shots per second
+  splash?: number;       // radius in tiles (0 = single target)
 }
 
-export interface BuildingRemovedMessage {
-  type: 'buildingRemoved';
-  buildingId: string;
-  refund: Resources;
+export interface BuildingDefinition {
+  type: BuildingType;
+  name: string;
+  description: string;
+  width: number;
+  height: number;
+  color: number;            // fallback colour when a sprite is missing
+  cost: number;             // gold, level 1
+  buildTime: number;        // seconds, level 1
+  hp: number;               // level 1
+  availableFrom: Age;
+  limits: number[];         // max count per age (index = age order)
+  produces?: ResourceType;
+  productionRate?: number;  // per hour at level 1
+  storage?: number;         // food/gold capacity added at level 1
+  armyCapacity?: [base: number, perLevel: number];
+  defense?: DefenseStats;
+  isDefensive?: boolean;
+  allowAdjacent?: boolean;  // walls: may touch other buildings
+  instant?: boolean;        // built and upgraded without a worker or a timer
+  trains?: UnitType[];
+  fixedLevel?: boolean;     // level follows the age (Town Center)
 }
 
-export type ServerMessage =
-  | StateUpdateMessage
-  | ErrorMessage
-  | BuildingPlacedMessage
-  | ConstructionCompleteMessage
-  | BuildingRemovedMessage;
+export type UnitType = 'warrior' | 'archer' | 'cavalry' | 'catapult' | 'tank' | 'bomber';
 
-// ============================================================
-// Unit & Combat Types
-// ============================================================
-
-export type UnitType = 'warrior' | 'archer' | 'cavalry' | 'catapult';
-
-export type UnitState = 'idle' | 'moving' | 'attacking' | 'dead';
+export type TargetPreference = 'any' | 'defensive' | 'resource';
 
 export interface UnitDefinition {
   type: UnitType;
   name: string;
-  hp: number;              // Base health points
-  damage: number;          // Base damage per attack
-  attackSpeed: number;     // Attacks per second
-  range: number;           // Attack range in grid tiles
-  moveSpeed: number;       // Tiles per second
-  trainingTime: number;    // Seconds to train
-  preferredTarget?: 'building' | 'defensive' | 'any';  // AI targeting preference
-  color: number;           // Placeholder color until sprites
+  description: string;
+  hp: number;
+  damage: number;          // per hit at level 1
+  attackSpeed: number;     // hits per second
+  range: number;           // tiles
+  moveSpeed: number;       // tiles per second
+  space: number;           // army capacity used
+  cost: ResourceCost;
+  trainingTime: number;    // seconds
+  trainedAt: BuildingType;
+  requiresLevel: number;   // level of the training building
+  preferredTarget: TargetPreference;
+  splash?: number;
+  wallDamageMultiplier?: number;
+  flying?: boolean;
+  projectileSpeed?: number; // tiles per second; melee when undefined
+  color: number;
 }
 
-export interface UnitData {
+export type TechId =
+  | 'irrigation' | 'prospecting' | 'masonry' | 'ballistics'
+  | 'tactics' | 'logistics' | 'plunder' | 'engineering';
+
+export interface TechDefinition {
+  id: TechId;
+  name: string;
+  description: string;
+  perLevel: number;        // percent (or flat amount) per level
+}
+
+export type BlessingId = 'harvest' | 'valor' | 'aegis';
+
+export interface BlessingDefinition {
+  id: BlessingId;
+  name: string;
+  description: string;
+}
+
+// ============================================================
+// Player state
+// ============================================================
+
+export interface BuildingData {
   id: string;
-  type: UnitType;
-  hp: number;              // Current HP
-  maxHp: number;
-  state: UnitState;
-  row: number;             // Current grid position (fractional for smooth movement)
+  type: BuildingType;
+  row: number;
   col: number;
-  targetId?: string;       // ID of building/unit being targeted
-  targetRow?: number;      // Destination grid position
-  targetCol?: number;
+  level: number;
+  /** Set while a new building is under construction (it does nothing until done). */
+  constructionStartedAt?: number;
+  constructionEndsAt?: number;
+  /** Set while an upgrade is running (the building keeps working at its current level). */
+  upgradeStartedAt?: number;
+  upgradeEndsAt?: number;
+  /** Producers: when the internal store was last emptied. */
+  lastCollectedAt?: number;
 }
 
-export interface TroopSlot {
-  type: UnitType;
-  count: number;
+export interface BaseLayout {
+  buildings: BuildingData[];
+  lastSaved: number;
 }
 
-// ============================================================
-// Battle Types
-// ============================================================
+export type NodeType = 'berry' | 'ore';
 
-export type BattlePhase = 'setup' | 'running' | 'ended';
-
-export interface BattleState {
+export interface ResourceNode {
   id: string;
-  phase: BattlePhase;
-  attackerId: string;
-  defenderId: string;
-  defenderBase: BuildingData[];  // Snapshot of defender's base
-  units: UnitData[];             // All active units
-  tick: number;                  // Current simulation tick
-  destructionPercent: number;    // 0-100%
-  loot: Resources;               // Resources gained by attacker
-  startTime: number;
-  endTime?: number;
-}
-
-export interface BattleResult {
-  battleId: string;
-  attackerId: string;
-  defenderId: string;
-  destructionPercent: number;
-  stars: number;                 // 0-3 stars based on destruction
-  loot: Resources;
-  duration: number;              // Battle duration in seconds
-}
-
-// ============================================================
-// Battle Network Messages (Client -> Server)
-// ============================================================
-
-export interface StartBattleMessage {
-  type: 'startBattle';
-  defenderId: string;
-  troops: TroopSlot[];
-}
-
-export interface DeployUnitMessage {
-  type: 'deployUnit';
-  unitType: UnitType;
+  type: NodeType;
   row: number;
   col: number;
 }
 
-export interface EndBattleMessage {
-  type: 'endBattle';
+export interface TrainingJob {
+  id: string;
+  buildingId: string;
+  unit: UnitType;
+  startsAt: number;
+  endsAt: number;
 }
 
-export type BattleClientMessage =
-  | StartBattleMessage
-  | DeployUnitMessage
-  | EndBattleMessage;
+export interface TimedJob<T extends string> {
+  id: T;
+  startedAt: number;
+  endsAt: number;
+}
+
+export type ArmyCounts = Record<UnitType, number>;
+
+export interface PlayerStats {
+  battlesWon: number;
+  battlesLost: number;
+  starsEarned: number;
+  defensesWon: number;
+  defensesLost: number;
+  unitsTrained: number;
+  nodesGathered: number;
+  resourcesCollected: number;
+  lootTaken: number;
+  buildingsBuilt: number;
+  upgradesDone: number;
+}
+
+export interface BattleLogEntry {
+  id: string;
+  at: number;
+  role: 'attack' | 'defense';
+  opponent: string;
+  stars: number;
+  destruction: number;
+  loot: Resources;       // gained (attack) or lost (defense)
+  medals: number;        // delta
+  replay?: BattleReplay;
+}
+
+export interface PlayerState {
+  version: number;
+  id: string;
+  name: string;
+  nation: Nation | null;
+  age: Age;
+  ageAdvance: { startedAt: number; endsAt: number } | null;
+  resources: Resources;
+  crowns: number;
+  medals: number;
+  buildings: BuildingData[];
+  nodes: ResourceNode[];
+  nextNodeAt: number;
+  army: ArmyCounts;
+  training: TrainingJob[];
+  unitLevels: ArmyCounts;
+  unitUpgrade: TimedJob<UnitType> | null;
+  techs: Partial<Record<TechId, number>>;
+  research: TimedJob<TechId> | null;
+  blessing: { id: BlessingId; endsAt: number } | null;
+  campaign: Record<string, number>;   // mission id -> best stars
+  questsClaimed: string[];
+  stats: PlayerStats;
+  shieldUntil: number;
+  battleLog: BattleLogEntry[];
+  /** The alliance this player belongs to (online play only). */
+  allianceId: string | null;
+  lastTroopRequestAt: number;
+  seq: number;          // id / rng counter
+  createdAt: number;
+  updatedAt: number;
+}
 
 // ============================================================
-// Battle Network Messages (Server -> Client)
+// Actions (client -> game core)
 // ============================================================
 
-export interface BattleStartedMessage {
-  type: 'battleStarted';
+export type RushTarget = 'building' | 'age' | 'research' | 'unitUpgrade' | 'training';
+
+export type GameAction =
+  | { type: 'setup'; name: string; nation: Nation }
+  | { type: 'place'; buildingType: BuildingType; row: number; col: number }
+  | { type: 'move'; buildingId: string; row: number; col: number }
+  | { type: 'remove'; buildingId: string }
+  | { type: 'upgrade'; buildingId: string }
+  | { type: 'cancel'; buildingId: string }
+  | { type: 'rush'; target: RushTarget; id?: string }
+  | { type: 'collect'; buildingId: string }
+  | { type: 'collectAll' }
+  | { type: 'gather'; nodeId: string }
+  | { type: 'advanceAge' }
+  | { type: 'train'; buildingId: string; unit: UnitType; count?: number }
+  | { type: 'cancelTraining'; jobId: string }
+  | { type: 'research'; tech: TechId }
+  | { type: 'upgradeUnit'; unit: UnitType }
+  | { type: 'bless'; blessing: BlessingId }
+  | { type: 'trade'; from: ResourceType; to: ResourceType; amount: number }
+  | { type: 'claimQuest'; questId: string }
+  | { type: 'devGrant' };
+
+export interface GameEvent {
+  type:
+    | 'collected' | 'gathered' | 'built' | 'upgraded' | 'ageAdvanced'
+    | 'trained' | 'researched' | 'unitUpgraded' | 'questClaimed' | 'refund';
+  buildingId?: string;
+  row?: number;
+  col?: number;
+  resources?: ResourceCost;
+  crowns?: number;
+  text?: string;
+}
+
+export interface ActionResult {
+  ok: boolean;
+  error?: string;
+  events: GameEvent[];
+}
+
+// ============================================================
+// Battles
+// ============================================================
+
+export type BattleKind = 'raid' | 'campaign';
+
+export interface BattleDefender {
+  id: string;               // player id, mission id, or bot id
+  name: string;
+  nation: Nation | null;
+  age: Age;
+  medals: number;
+  isBot: boolean;
+  buildings: BuildingData[];
+  loot: Resources;          // what a full clear can take
+  hpBonus: number;          // percent
+  defenseBonus: number;     // percent
+}
+
+export interface BattleAttacker {
+  id: string;
+  name: string;
+  nation: Nation | null;
+  army: ArmyCounts;
+  unitLevels: ArmyCounts;
+  damageBonus: number;      // percent
+  lootBonus: number;        // percent
+}
+
+export interface BattleSetup {
+  id: string;
+  kind: BattleKind;
+  seed: number;
+  missionId?: string;
+  defender: BattleDefender;
+  attacker: BattleAttacker;
+}
+
+export type BattleCommand =
+  | { tick: number; type: 'deploy'; unit: UnitType; row: number; col: number }
+  | { tick: number; type: 'end' };
+
+export interface BattleResult {
   battleId: string;
-  defenderBase: BuildingData[];
-  defenderUsername: string;
+  stars: number;
+  destruction: number;      // 0-100
+  loot: Resources;           // what the attacker receives (bonuses included)
+  taken: Resources;          // what the defender loses
+  deployed: ArmyCounts;
+  losses: ArmyCounts;
+  ticks: number;
+  townCenterDestroyed: boolean;
 }
 
-export interface BattleTickMessage {
-  type: 'battleTick';
-  tick: number;
-  units: UnitData[];
-  buildings: BuildingData[];     // Updated building HP
-  destructionPercent: number;
+export interface BattleReplay {
+  setup: BattleSetup;
+  commands: BattleCommand[];
 }
 
-export interface BattleEndedMessage {
-  type: 'battleEnded';
+export interface BattleOutcome {
   result: BattleResult;
+  medals: number;           // delta applied to the attacker
+  crowns: number;           // campaign rewards
+  firstClear: boolean;
 }
-
-export type BattleServerMessage =
-  | BattleStartedMessage
-  | BattleTickMessage
-  | BattleEndedMessage
-  | ErrorMessage;
 
 // ============================================================
-// Matchmaking Types
+// Campaign & quests
 // ============================================================
 
-export interface FindMatchMessage {
-  type: 'findMatch';
+export interface CampaignMission {
+  id: string;
+  name: string;
+  blurb: string;
+  age: Age;
+  strength: number;         // 0..1 how built-up the base is
+  seed: number;
+  loot: Resources;
+  crowns: number;           // reward for the first three-star clear
 }
 
-export interface MatchFoundMessage {
-  type: 'matchFound';
-  attackerId: string;  // Current player's MongoDB ID (for BattleRoom)
-  opponent: {
-    odId: string;
-    username: string;
-    base: BuildingData[];
-  };
+export interface QuestDefinition {
+  id: string;
+  title: string;
+  hint: string;
+  crowns: number;
+  reward?: ResourceCost;
 }
 
-export interface NoMatchFoundMessage {
-  type: 'noMatchFound';
-  reason: string;
+export interface QuestStatus {
+  quest: QuestDefinition;
+  progress: number;
+  goal: number;
+  done: boolean;
+  claimed: boolean;
 }
 
-export type MatchmakingClientMessage = FindMatchMessage;
+// ============================================================
+// Alliances
+// ============================================================
 
-export type MatchmakingServerMessage =
-  | MatchFoundMessage
-  | NoMatchFoundMessage
-  | ErrorMessage;
+export type AllianceRole = 'leader' | 'member';
+
+export interface AllianceMember {
+  id: string;
+  name: string;
+  nation: Nation | null;
+  age: Age;
+  medals: number;
+  role: AllianceRole;
+  joinedAt: number;
+  /** Troops given to other members. */
+  donated: number;
+}
+
+/** A member asking the others for troops. */
+export interface TroopRequest {
+  /** Army space the request can take. */
+  space: number;
+  filled: { unit: UnitType; from: string }[];
+  /** How many of `filled` the requester has already taken home. */
+  claimed: number;
+}
+
+export interface AllianceMessage {
+  id: string;
+  at: number;
+  /** Player id, or '' for a notice written by the game. */
+  from: string;
+  fromName: string;
+  kind: 'text' | 'notice' | 'request';
+  text: string;
+  request?: TroopRequest;
+}
+
+export interface Alliance {
+  id: string;
+  name: string;
+  description: string;
+  members: AllianceMember[];
+  chat: AllianceMessage[];
+  createdAt: number;
+  seq: number;
+}
+
+/** One line of the list of alliances to join. */
+export interface AllianceSummary {
+  id: string;
+  name: string;
+  description: string;
+  members: number;
+  medals: number;
+  full: boolean;
+}
+
+/** Everything a player can ask of the alliance system. */
+export type AllianceOp =
+  | { op: 'list' }
+  | { op: 'create'; name: string; description: string }
+  | { op: 'join'; allianceId: string }
+  | { op: 'leave' }
+  | { op: 'kick'; memberId: string }
+  | { op: 'say'; text: string }
+  | { op: 'request' }
+  | { op: 'donate'; messageId: string; unit: UnitType };
+
+// ============================================================
+// Network messages
+// ============================================================
+
+export interface LeaderboardEntry {
+  name: string;
+  nation: Nation | null;
+  age: Age;
+  medals: number;
+  you?: boolean;
+}
+
+/** Client -> server message names and payloads. */
+export interface ClientMessages {
+  action: { seq: number; action: GameAction };
+  findMatch: { skip?: boolean };
+  startMission: { missionId: string };
+  /** Sent when the first troop can be dropped: the server starts its battle clock. */
+  battleBegin: { battleId: string };
+  battleEnd: { battleId: string; commands: BattleCommand[] };
+  leaderboard: Record<string, never>;
+  alliance: AllianceOp;
+}
+
+/** Server -> client message names and payloads. */
+export interface ServerMessages {
+  state: { state: PlayerState; now: number };
+  actionResult: { seq: number; result: ActionResult };
+  battleSetup: { setup: BattleSetup };
+  battleOutcome: { outcome: BattleOutcome };
+  leaderboard: { entries: LeaderboardEntry[] };
+  /** The player's alliance as it is now (null: in none). Sent on login and on every change. */
+  alliance: { alliance: Alliance | null };
+  allianceList: { entries: AllianceSummary[] };
+  error: { code: string; message: string };
+}

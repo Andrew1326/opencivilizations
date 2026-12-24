@@ -4,6 +4,7 @@ Designed for realistic isometric building renders with proper shadows,
 ambient occlusion, and post-processing.
 """
 
+import os
 import bpy
 import math
 from mathutils import Vector
@@ -51,8 +52,10 @@ def setup_scene(resolution=512, samples=256):
     cycles.transmission_bounces = 8
     cycles.transparent_max_bounces = 8
 
-    # Try GPU
+    # Try GPU (set CYCLES_DEVICE=CPU to keep the GPU free)
     try:
+        if os.environ.get('CYCLES_DEVICE', '').upper() == 'CPU':
+            raise RuntimeError('CPU requested')
         cycles.device = 'GPU'
         prefs = bpy.context.preferences.addons['cycles'].preferences
         prefs.compute_device_type = 'CUDA'

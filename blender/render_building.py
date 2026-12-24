@@ -55,6 +55,29 @@ def _load_builders():
     BUILDING_BUILDERS['temple'] = build_temple
     from buildings.market import build_market
     BUILDING_BUILDERS['market'] = build_market
+    from buildings.blacksmith import build_blacksmith
+    BUILDING_BUILDERS['blacksmith'] = build_blacksmith
+    from buildings.library import build_library
+    BUILDING_BUILDERS['library'] = build_library
+    from buildings.stable import build_stable
+    BUILDING_BUILDERS['stable'] = build_stable
+    from buildings.castle import build_castle
+    BUILDING_BUILDERS['castle'] = build_castle
+    from buildings.university import build_university
+    BUILDING_BUILDERS['university'] = build_university
+    from buildings.oil_well import build_oil_well
+    BUILDING_BUILDERS['oilWell'] = build_oil_well
+    from buildings.factory import build_factory
+    BUILDING_BUILDERS['factory'] = build_factory
+    from buildings.airfield import build_airfield
+    BUILDING_BUILDERS['airfield'] = build_airfield
+    from buildings.data_centre import build_data_centre
+    BUILDING_BUILDERS['dataCentre'] = build_data_centre
+
+    # Map props (trees, rocks, pickups, rubble, construction site, flag).
+    # Render with --output client/public/assets/props/<name>.png
+    from buildings import props
+    BUILDING_BUILDERS.update(props.PROP_BUILDERS)
 
 
 def parse_args():

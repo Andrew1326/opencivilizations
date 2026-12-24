@@ -1,19 +1,29 @@
 """
 CLI entry point — render a unit's animation frames as a sprite sheet.
 
-Renders each frame of a chosen animation (move/shoot) from a chosen direction,
-then composites all frames into a horizontal sprite sheet PNG.
+Renders each frame of a chosen animation from each direction, then composites
+all frames into one sprite sheet PNG.
 
 Usage:
-  blender --background --python blender/render_unit.py -- --unit rangedShooter --anim move
+  blender --background --python blender/render_unit.py -- --unit warrior --anim move
+  blender --background --python blender/render_unit.py -- --unit warrior --anim attack
   blender --background --python blender/render_unit.py -- --unit rangedShooter --anim shoot
-  blender --background --python blender/render_unit.py -- --unit rangedShooter --anim move --directions 8
-  blender --background --python blender/render_unit.py -- --unit rangedShooter --anim shoot --output /tmp/test_sheet.png
+  blender --background --python blender/render_unit.py -- --unit tank --anim attack \
+      --only-dirs 0,2 --output /tmp/test_sheet.png
+
+Set CYCLES_DEVICE=CPU to keep the GPU free.
 
 Output: A sprite sheet with rows = directions, columns = frames.
-  Row 0 = South (toward camera), Row 1 = SW, Row 2 = West, ... (clockwise)
+  Rows are screen-compass directions, clockwise starting from "toward the
+  camera": S (down), SW (down-left), W (left), NW, N (up/away), NE, E (right), SE.
 
 Also generates a JSON metadata file alongside the PNG.
+
+Units:
+  rangedShooter           move, shoot
+  warrior, cavalry,
+  catapult, tank, bomber  move, attack
+  villager                move
 """
 
 import sys
@@ -33,7 +43,19 @@ UNIT_BUILDERS = {}
 
 def _load_builders():
     from units.ranged_shooter import build_ranged_shooter
+    from units.warrior import build_warrior
+    from units.cavalry import build_cavalry
+    from units.catapult import build_catapult
+    from units.tank import build_tank
+    from units.bomber import build_bomber
+    from units.villager import build_villager
     UNIT_BUILDERS['rangedShooter'] = build_ranged_shooter
+    UNIT_BUILDERS['warrior'] = build_warrior
+    UNIT_BUILDERS['cavalry'] = build_cavalry
+    UNIT_BUILDERS['catapult'] = build_catapult
+    UNIT_BUILDERS['tank'] = build_tank
+    UNIT_BUILDERS['bomber'] = build_bomber
+    UNIT_BUILDERS['villager'] = build_villager
 
 
 def parse_args():
@@ -44,8 +66,8 @@ def parse_args():
         argv = []
 
     parser = argparse.ArgumentParser(description="Render unit animation sprite sheet.")
-    parser.add_argument("--unit", required=True, help="Unit type: rangedShooter")
-    parser.add_argument("--anim", required=True, help="Animation: move, shoot")
+    parser.add_argument("--unit", required=True, help="Unit key, e.g. rangedShooter, warrior, tank")
+    parser.add_argument("--anim", required=True, help="Animation: move, attack (shoot for rangedShooter)")
     parser.add_argument("--directions", type=int, default=8,
                         help="Number of rotation directions (4 or 8). Default: 8")
     parser.add_argument("--frame-size", type=int, default=128,
@@ -56,135 +78,75 @@ def parse_args():
                         help="Output path. Default: client/public/assets/units/{unit}_{anim}.png")
     parser.add_argument("--blend-output", default=None,
                         help="Save .blend file for inspection. Optional.")
+    parser.add_argument("--only-dirs", default=None,
+                        help="Comma-separated direction indices to render (test strips). Needs --output.")
+    parser.add_argument("--threads", type=int, default=0,
+                        help="Render threads (0 = all cores). Use when running several renders at once.")
+    parser.add_argument("--shadow", choices=('soft', 'legacy'), default='soft',
+                        help="soft: short soft shadow that stays inside the frame (default). "
+                             "legacy: the original long hard shadow.")
+    parser.add_argument("--legacy-directions", action='store_true',
+                        help="Row order of the first archer sheets (starts 45° off, runs the other way).")
     return parser.parse_args(argv)
 
 
-ANIM_CONFIG = {
-    'move': {
-        'action_name': 'ArcherWalk',
-        'frame_start': 1,
-        'frame_end': 24,
-        'frame_step': 3,  # every 3rd frame → 8 frames
-    },
-    'shoot': {
-        'action_name': 'ArcherShoot',
-        'frame_start': 1,
-        'frame_end': 30,
-        'frame_step': 3,  # every 3rd frame → 10 frames
-    },
+# ── Rigs ─────────────────────────────────────────────────────────────
+
+# Keyframed NLA animations of the armature-based archer
+NLA_ANIMS = {
+    'move':  {'track': 'Walk',  'frame_start': 1, 'frame_end': 24, 'frame_step': 3},   # 8 frames
+    'shoot': {'track': 'Shoot', 'frame_start': 1, 'frame_end': 30, 'frame_step': 3},   # 10 frames
 }
 
 
-def _activate_animation(arm_obj, anim_name):
-    """Activate the right NLA track for the chosen animation."""
-    config = ANIM_CONFIG[anim_name]
+class _NlaAnimation:
+    """Animation stored as an NLA track on an armature (the archer)."""
 
-    # Mute all NLA tracks
-    for track in arm_obj.animation_data.nla_tracks:
-        track.mute = True
+    def __init__(self, arm_obj, config):
+        self.arm_obj = arm_obj
+        self.config = config
+        self.frame_numbers = list(range(config['frame_start'], config['frame_end'] + 1,
+                                        config['frame_step']))
+        self.frames = len(self.frame_numbers)
 
-    # Find and unmute the target track
-    track_map = {'move': 'Walk', 'shoot': 'Shoot'}
-    target_track = track_map[anim_name]
-    for track in arm_obj.animation_data.nla_tracks:
-        if track.name == target_track:
-            track.mute = False
-            break
+    def activate(self):
+        anim_data = self.arm_obj.animation_data
+        for track in anim_data.nla_tracks:
+            track.mute = track.name != self.config['track']
+        anim_data.action = None   # nothing may override the NLA
 
-    # Ensure no active action overrides NLA
-    arm_obj.animation_data.action = None
-
-    return config
-
-
-def _render_frames(scene, arm_obj, config, direction_deg, frame_size, tmp_dir):
-    """Render all frames for one direction. Returns list of frame file paths."""
-    frames = []
-    frame_range = range(config['frame_start'], config['frame_end'] + 1, config['frame_step'])
-
-    for i, frame in enumerate(frame_range):
-        scene.frame_set(frame)
+    def apply(self, index):
+        bpy.context.scene.frame_set(self.frame_numbers[index])
         bpy.context.view_layer.update()
 
-        filepath = os.path.join(tmp_dir, f"dir{direction_deg:03d}_f{i:03d}.png")
-        scene.render.filepath = filepath
-        bpy.ops.render.render(write_still=True)
-        frames.append(filepath)
 
-    return frames
-
-
-def _composite_sprite_sheet(all_frames, num_directions, frames_per_dir, frame_size, output_path):
-    """Stitch individual frame renders into a sprite sheet.
-
-    Layout: rows = directions, columns = frames
-    Uses Blender's compositor to load and combine images.
-    """
-    # We'll use Python + bpy.data.images to composite
-    sheet_w = frames_per_dir * frame_size
-    sheet_h = num_directions * frame_size
-
-    # Create blank image for the sheet
-    sheet = bpy.data.images.new("SpriteSheet", width=sheet_w, height=sheet_h, alpha=True)
-    pixels = [0.0] * (sheet_w * sheet_h * 4)
-
-    for dir_idx in range(num_directions):
-        for frame_idx in range(frames_per_dir):
-            filepath = all_frames[dir_idx][frame_idx]
-            if not os.path.exists(filepath):
-                continue
-
-            frame_img = bpy.data.images.load(filepath)
-            # Resize if needed
-            if frame_img.size[0] != frame_size or frame_img.size[1] != frame_size:
-                frame_img.scale(frame_size, frame_size)
-
-            frame_pixels = list(frame_img.pixels)
-            fw, fh = frame_img.size
-
-            # Place in sheet: row = dir_idx (from bottom in Blender image coords)
-            # Blender images are bottom-up, so row 0 = bottom
-            # We want direction 0 (South) at top of sheet → flip y
-            sheet_row = num_directions - 1 - dir_idx
-
-            for py in range(fh):
-                for px in range(fw):
-                    src_idx = (py * fw + px) * 4
-                    dst_x = frame_idx * frame_size + px
-                    dst_y = sheet_row * frame_size + py
-                    dst_idx = (dst_y * sheet_w + dst_x) * 4
-                    if dst_idx + 3 < len(pixels) and src_idx + 3 < len(frame_pixels):
-                        pixels[dst_idx]     = frame_pixels[src_idx]
-                        pixels[dst_idx + 1] = frame_pixels[src_idx + 1]
-                        pixels[dst_idx + 2] = frame_pixels[src_idx + 2]
-                        pixels[dst_idx + 3] = frame_pixels[src_idx + 3]
-
-            bpy.data.images.remove(frame_img)
-
-    sheet.pixels = pixels
-    sheet.filepath_raw = output_path
-    sheet.file_format = 'PNG'
-    sheet.save()
-    bpy.data.images.remove(sheet)
+class _NlaRig:
+    def __init__(self, arm_obj):
+        self.root = arm_obj
+        self.animations = {name: _NlaAnimation(arm_obj, cfg) for name, cfg in NLA_ANIMS.items()}
 
 
-def _write_metadata(output_path, unit_name, anim_name, num_directions, frames_per_dir, frame_size):
-    """Write a JSON metadata file alongside the sprite sheet."""
-    meta = {
-        'unit': unit_name,
-        'animation': anim_name,
-        'frameWidth': frame_size,
-        'frameHeight': frame_size,
-        'framesPerDirection': frames_per_dir,
-        'directions': num_directions,
-        'directionOrder': _direction_labels(num_directions),
-        'sheetWidth': frames_per_dir * frame_size,
-        'sheetHeight': num_directions * frame_size,
-    }
-    meta_path = output_path.replace('.png', '.json')
-    with open(meta_path, 'w') as f:
-        json.dump(meta, f, indent=2)
-    print(f"Metadata: {meta_path}")
+def _as_rig(built):
+    """Builders return a UnitRig; the archer still returns (armature, walk, shoot)."""
+    if isinstance(built, tuple):
+        return _NlaRig(built[0])
+    return built
+
+
+# ── Directions ───────────────────────────────────────────────────────
+
+# The camera sits at azimuth 45° and every unit faces -Y at yaw 0, so a yaw of
+# +45° turns it straight toward the camera.
+CAMERA_FACING_YAW = 45.0
+
+
+def _direction_yaw(dir_idx, num_directions, legacy=False):
+    """Yaw (degrees) of the unit root for a sheet row."""
+    step = 360.0 / num_directions
+    if legacy:
+        return dir_idx * step
+    # clockwise on screen = clockwise seen from above = decreasing yaw
+    return CAMERA_FACING_YAW - dir_idx * step
 
 
 def _direction_labels(n):
@@ -197,6 +159,102 @@ def _direction_labels(n):
         return [f"{int(i * 360 / n)}deg" for i in range(n)]
 
 
+# ── Lighting ─────────────────────────────────────────────────────────
+
+def _soften_unit_shadow(sun_elevation=73.0, sun_size=14.0):
+    """Units get a short, soft shadow that fits inside the 128 px cell.
+
+    The scene's main light is the sun disc of the sky texture. At its default
+    45° and pin-sharp size it throws a hard shadow as long as the unit is tall,
+    which runs out of the frame. A higher, wider sun keeps the same light
+    direction and gives a soft patch under the figure.
+    """
+    world = bpy.context.scene.world
+    for node in world.node_tree.nodes:
+        if node.type == 'TEX_SKY':
+            node.sun_elevation = math.radians(sun_elevation)
+            node.sun_size = math.radians(sun_size)
+
+
+# ── Rendering ────────────────────────────────────────────────────────
+
+def _render_frames(scene, animation, row, tmp_dir):
+    """Render all frames for one direction. Returns list of frame file paths."""
+    frames = []
+    for i in range(animation.frames):
+        animation.apply(i)
+        filepath = os.path.join(tmp_dir, f"row{row:02d}_f{i:03d}.png")
+        scene.render.filepath = filepath
+        bpy.ops.render.render(write_still=True)
+        frames.append(filepath)
+    return frames
+
+
+# Alpha below this is render haze around the shadow, not shadow: cut it so the
+# background is really transparent (and the PNG compresses).
+ALPHA_FLOOR = 0.07
+
+
+def _composite_sprite_sheet(all_frames, frames_per_dir, frame_size, output_path, clean_alpha=True):
+    """Stitch individual frame renders into a sprite sheet.
+
+    Layout: rows = directions (first row at the top), columns = frames.
+    """
+    import numpy as np
+
+    num_rows = len(all_frames)
+    sheet_w = frames_per_dir * frame_size
+    sheet_h = num_rows * frame_size
+    pixels = np.zeros((sheet_h, sheet_w, 4), dtype=np.float32)
+
+    for row, row_frames in enumerate(all_frames):
+        for col, filepath in enumerate(row_frames):
+            if not os.path.exists(filepath):
+                continue
+            frame_img = bpy.data.images.load(filepath)
+            if frame_img.size[0] != frame_size or frame_img.size[1] != frame_size:
+                frame_img.scale(frame_size, frame_size)
+            buf = np.empty(frame_size * frame_size * 4, dtype=np.float32)
+            frame_img.pixels.foreach_get(buf)
+            bpy.data.images.remove(frame_img)
+
+            # Blender images are bottom-up: the first sheet row is the top one
+            y0 = (num_rows - 1 - row) * frame_size
+            x0 = col * frame_size
+            pixels[y0:y0 + frame_size, x0:x0 + frame_size] = buf.reshape(frame_size, frame_size, 4)
+
+    if clean_alpha:
+        alpha = np.clip((pixels[..., 3] - ALPHA_FLOOR) / (1.0 - ALPHA_FLOOR), 0.0, 1.0)
+        pixels[..., 3] = alpha
+        pixels[alpha <= 0.0, :3] = 0.0
+
+    sheet = bpy.data.images.new("SpriteSheet", width=sheet_w, height=sheet_h, alpha=True)
+    sheet.pixels.foreach_set(pixels.ravel())
+    sheet.filepath_raw = output_path
+    sheet.file_format = 'PNG'
+    sheet.save()
+    bpy.data.images.remove(sheet)
+
+
+def _write_metadata(output_path, unit_name, anim_name, labels, frames_per_dir, frame_size):
+    """Write a JSON metadata file alongside the sprite sheet."""
+    meta = {
+        'unit': unit_name,
+        'animation': anim_name,
+        'frameWidth': frame_size,
+        'frameHeight': frame_size,
+        'framesPerDirection': frames_per_dir,
+        'directions': len(labels),
+        'directionOrder': labels,
+        'sheetWidth': frames_per_dir * frame_size,
+        'sheetHeight': len(labels) * frame_size,
+    }
+    meta_path = os.path.splitext(output_path)[0] + '.json'
+    with open(meta_path, 'w') as f:
+        json.dump(meta, f, indent=2)
+    print(f"Metadata: {meta_path}")
+
+
 def main():
     args = parse_args()
     _load_builders()
@@ -205,9 +263,12 @@ def main():
         print(f"ERROR: Unknown unit '{args.unit}'. Available: {', '.join(UNIT_BUILDERS.keys())}")
         sys.exit(1)
 
-    if args.anim not in ANIM_CONFIG:
-        print(f"ERROR: Unknown anim '{args.anim}'. Available: {', '.join(ANIM_CONFIG.keys())}")
-        sys.exit(1)
+    rows = list(range(args.directions))
+    if args.only_dirs:
+        if not args.output:
+            print("ERROR: --only-dirs renders a partial sheet; give it an --output path.")
+            sys.exit(1)
+        rows = [int(x) for x in args.only_dirs.split(',')]
 
     # Output path
     if args.output:
@@ -222,22 +283,32 @@ def main():
 
     # Setup scene
     scene = setup_scene(resolution=args.frame_size, samples=args.samples)
+    if args.threads > 0:
+        scene.render.threads_mode = 'FIXED'
+        scene.render.threads = args.threads
 
     # Build unit
     print("Building unit model and rig...")
-    builder = UNIT_BUILDERS[args.unit]
-    arm_obj, walk_action, shoot_action = builder()
+    rig = _as_rig(UNIT_BUILDERS[args.unit]())
 
-    # Activate animation
-    config = _activate_animation(arm_obj, args.anim)
-    frame_range = range(config['frame_start'], config['frame_end'] + 1, config['frame_step'])
-    frames_per_dir = len(list(frame_range))
+    if args.anim not in rig.animations:
+        print(f"ERROR: Unit '{args.unit}' has no anim '{args.anim}'. "
+              f"Available: {', '.join(rig.animations.keys())}")
+        sys.exit(1)
+    animation = rig.animations[args.anim]
+    if hasattr(animation, 'activate'):
+        animation.activate()
+    frames_per_dir = animation.frames
 
     # Setup rendering environment
     setup_lighting()
+    if args.shadow == 'soft':
+        _soften_unit_shadow()
     add_shadow_catcher()
 
-    # Camera setup for units — closer, smaller ortho scale
+    # Camera setup for units — closer, smaller ortho scale.
+    # The ground point (0, 0, 0) lands at x = 50 %, y = 72 % of the frame
+    # (64, 92.5 in a 128 px cell) for every unit.
     setup_camera(ortho_scale=3.5, target_z=0.9, elevation=30, azimuth=45, distance=20)
 
     setup_compositing()
@@ -248,26 +319,27 @@ def main():
 
     # Render each direction
     all_frames = []
-    dir_step = 360.0 / args.directions
+    labels = _direction_labels(args.directions)
 
-    for dir_idx in range(args.directions):
-        direction_deg = int(dir_idx * dir_step)
-        print(f"\n  Direction {dir_idx + 1}/{args.directions}: {direction_deg}° ...")
+    for n, dir_idx in enumerate(rows):
+        yaw = _direction_yaw(dir_idx, args.directions, legacy=args.legacy_directions)
+        print(f"\n  Direction {n + 1}/{len(rows)}: {labels[dir_idx]} (yaw {yaw:.0f}°) ...")
 
-        # Rotate the armature for this direction
-        arm_obj.rotation_euler = (0, 0, math.radians(direction_deg))
+        rig.root.rotation_euler = (0, 0, math.radians(yaw))
         bpy.context.view_layer.update()
 
-        dir_frames = _render_frames(scene, arm_obj, config, direction_deg, args.frame_size, tmp_dir)
+        dir_frames = _render_frames(scene, animation, dir_idx, tmp_dir)
         all_frames.append(dir_frames)
         print(f"    Rendered {len(dir_frames)} frames")
 
     # Composite sprite sheet
-    print(f"\nCompositing sprite sheet ({frames_per_dir} frames × {args.directions} directions)...")
-    _composite_sprite_sheet(all_frames, args.directions, frames_per_dir, args.frame_size, output)
+    print(f"\nCompositing sprite sheet ({frames_per_dir} frames × {len(rows)} directions)...")
+    _composite_sprite_sheet(all_frames, frames_per_dir, args.frame_size, output,
+                            clean_alpha=args.shadow == 'soft')
 
     # Write metadata
-    _write_metadata(output, args.unit, args.anim, args.directions, frames_per_dir, args.frame_size)
+    _write_metadata(output, args.unit, args.anim, [labels[i] for i in rows],
+                    frames_per_dir, args.frame_size)
 
     # Cleanup temp frames
     import shutil
@@ -279,8 +351,8 @@ def main():
         print(f"Blend file: {args.blend_output}")
 
     print(f"\nDone! Sprite sheet: {output}")
-    print(f"  {frames_per_dir} frames × {args.directions} directions = {frames_per_dir * args.directions} cells")
-    print(f"  Sheet size: {frames_per_dir * args.frame_size} × {args.directions * args.frame_size} px")
+    print(f"  {frames_per_dir} frames × {len(rows)} directions = {frames_per_dir * len(rows)} cells")
+    print(f"  Sheet size: {frames_per_dir * args.frame_size} × {len(rows) * args.frame_size} px")
 
 
 if __name__ == "__main__":

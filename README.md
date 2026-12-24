@@ -1,6 +1,6 @@
 # OpenCivilizations
 
-A browser strategy game in the base-building genre (inspired by games like *DomiNations*, with its own name, art, units, balance and campaign). Found a settlement in the Stone Age, grow its economy, lead it through ten ages, raise an army and raid rival bases.
+A browser strategy game in the base-building genre, with its own art, units, balance and campaign. Found a settlement in the Stone Age, grow its economy, lead it through ten ages, raise an army and raid rival bases.
 
 It runs in any modern browser, on desktop and on phones, online against a server or offline with the save kept in the browser.
 

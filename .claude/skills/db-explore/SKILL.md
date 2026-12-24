@@ -22,7 +22,7 @@ MongoDB exploration for OpenCivilizations game.
 
 ### Connect
 ```bash
-mongosh "mongodb://localhost:27017/dominations"
+mongosh "mongodb://localhost:27037/opencivilizations"
 ```
 
 ### List Collections

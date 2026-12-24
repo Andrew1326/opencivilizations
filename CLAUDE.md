@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-OpenCivilizations - browser-based MMORTS inspired by DomiNations.
+OpenCivilizations - a browser strategy game: build a base, advance through ages, raid other bases.
 
 ## Mandatory Workflow
 

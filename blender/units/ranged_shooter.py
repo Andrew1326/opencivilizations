@@ -2,7 +2,7 @@
 Ranged Shooter (Archer) unit — procedural model, armature, and animations.
 
 Builds a stylized low-poly archer with:
-  - Chunky readable silhouette (DomiNations style)
+  - Chunky readable silhouette that stays clear at small sizes
   - Full armature: spine, chest, head, arms, legs
   - Bow mesh parented to hand bone
   - Quiver on back

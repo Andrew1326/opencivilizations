@@ -1,5 +1,5 @@
 """
-Town Center — DomiNations-style isometric building (realistic version).
+Town Center — isometric strategy-game building (realistic version).
 Cycles + procedural textures + detailed geometry.
 
 Run: blender --background --python blender/town_center.py
@@ -735,7 +735,8 @@ def main():
     print("Camera...")
     setup_camera()
 
-    output = os.path.expanduser("~/Desktop/dominations/client/public/assets/buildings/town_center.png")
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    output = os.path.join(repo, "client", "public", "assets", "buildings", "town_center.png")
     os.makedirs(os.path.dirname(output), exist_ok=True)
     scene.render.filepath = output
 
